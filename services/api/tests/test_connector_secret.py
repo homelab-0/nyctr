@@ -122,3 +122,104 @@ def test_only_the_resolver_reads_a_connector_secret_from_the_environment():
     assert offenders == []
     resolver = (ROOT / RESOLVER).read_text()
     assert PREFIX in resolver and ENV_READ.search(resolver)
+
+
+# Each module here reads the process environment. A new reader has to be named, with a reason.
+ENVIRONMENT_READERS = {
+    "config.py": "Settings loads NYCTR_ names through its env_prefix.",
+    "connector_secret.py": "The one reader for a connector credential.",
+    "integrations/core.py": "Connector host names and the CA bundle come from the environment.",
+    "main.py": "Starting the app with Settings() and no arguments reads the environment.",
+    "model.py": "A model credential is the environment value named by the connection.",
+    "notices.py": "A notice signing secret is the environment value named on the record.",
+}
+_ENV_ATTRS = frozenset({"environ", "environb", "getenv", "getenvb"})
+
+
+def _text(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _reads_environment(source):
+    """True when source reads the process environment, including through an alias."""
+    tree = ast.parse(source)
+    modules, importlib_names, importer_names = set(), set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "os":
+                    modules.add(bound)
+                elif alias.name == "importlib":
+                    importlib_names.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            if any(alias.name == "*" for alias in node.names):
+                return True
+            for alias in node.names:
+                if alias.name in _ENV_ATTRS:
+                    return True
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            for alias in node.names:
+                if alias.name == "import_module":
+                    importer_names.add(alias.asname or alias.name)
+
+    def os_module(node):
+        if isinstance(node, ast.Name) and node.id in modules:
+            return True
+        if not isinstance(node, ast.Call) or not node.args or _text(node.args[0]) != "os":
+            return False
+        func = node.func
+        if isinstance(func, ast.Name) and (func.id == "__import__" or func.id in importer_names):
+            return True
+        return isinstance(func, ast.Attribute) and func.attr == "import_module" and isinstance(func.value, ast.Name) \
+            and func.value.id in importlib_names
+
+    for node in ast.walk(tree):
+        targets, value = [], None
+        if isinstance(node, ast.Assign):
+            targets = [item for item in node.targets if isinstance(item, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets, value = [node.target], node.value
+        if value is not None and (os_module(value) or (isinstance(value, ast.Name) and value.id in modules)):
+            modules.update(item.id for item in targets)
+        if isinstance(node, ast.Attribute) and node.attr in _ENV_ATTRS and os_module(node.value):
+            return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" \
+                and len(node.args) >= 2 and os_module(node.args[0]) and _text(node.args[1]) in _ENV_ATTRS:
+            return True
+        if isinstance(node, ast.keyword) and node.arg == "env_prefix":
+            return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Settings" \
+                and not node.args and not node.keywords:
+            return True
+    return False
+
+
+def test_environment_reads_stay_on_the_named_list():
+    """os.environ and getenv stay in the named modules, whatever they are called in the file."""
+    found = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("*.py")
+        if _reads_environment(path.read_text())
+    )
+    assert found == sorted(ENVIRONMENT_READERS), found
+    assert all(ENVIRONMENT_READERS.values())
+    aliases = (
+        'from os import environ as E\nE["NYCTR_CONNECTOR_SECRET_" + n]\n',
+        'import os as o\no.environ.get("NYCTR_CONNECTOR_SECRET_X")\n',
+        'import os as o\no.getenv("NYCTR_MODEL_SECRET_X")\n',
+        'from os import *\ngetenv("NYCTR_MODEL_SECRET_X")\n',
+        '__import__("os").environ["NYCTR_CONNECTOR_SECRET_X"]\n',
+        'import importlib\nimportlib.import_module("os").getenv("NYCTR_MODEL_SECRET_X")\n',
+        'from importlib import import_module as load\nload("os").environb["NYCTR_CONNECTOR_SECRET_X"]\n',
+        'import os as o\ngetattr(o, "environ")\n',
+        'mod = __import__("os")\nmod.getenvb("NYCTR_MODEL_SECRET_X")\n',
+    )
+    assert all(_reads_environment(source) for source in aliases)
+    ordinary = (
+        "import os\nos.open('/tmp/fabricated')\n",
+        "import os as o\no.path.join('a', 'b')\n",
+        "from os.path import join\njoin('a', 'b')\n",
+    )
+    assert not any(_reads_environment(source) for source in ordinary)
