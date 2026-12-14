@@ -14,13 +14,15 @@ LABEL org.opencontainers.image.title="Nyctr" \
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
-    NYCTR_STATIC_DIR=/app/web
+    NYCTR_STATIC_DIR=/app/web \
+    NYCTR_DATA_DIR=/var/lib/nyctr \
+    NYCTR_DATA_DIR_MOUNTED=true
 WORKDIR /app
 COPY services/api/requirements.lock /tmp/requirements.lock
 RUN python -m pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock \
     && groupadd --gid 10001 nyctr \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin nyctr \
-    && install -d -o 10001 -g 10001 -m 0700 /var/lib/nyctr/model-keys
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/nyctr
 COPY services/api/nyctr/ /app/nyctr/
 COPY --from=web-build /build/web/dist/ /app/web/
 USER 10001:10001

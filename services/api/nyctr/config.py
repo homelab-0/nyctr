@@ -8,8 +8,26 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from . import peer
+
+
+def _sqlite_data_dir(database_url: str) -> str:
+    """Return the absolute directory of a SQLite database file, or empty when there is no file."""
+    try:
+        url = make_url(database_url)
+    except (ArgumentError, ValueError):
+        return ""
+    if not url.drivername.startswith("sqlite"):
+        return ""
+    database = url.database or ""
+    if not database or database == ":memory:" or database.startswith("file:"):
+        return ""
+    if url.query.get("mode") == "memory":
+        return ""
+    return str(Path(database).resolve().parent)
 
 
 def _browser_origin(name: str, parsed) -> str:
@@ -121,8 +139,13 @@ class Settings(BaseSettings):
     # http://name:4000). The server in ai_base_url is always allowed, on its own scheme and port only.
     # Empty allows no other, so a key cannot be sent anywhere else.
     model_hosts: str = ""
-    # Optional external encryption keyring path. Startup never reads or creates this file.
-    model_key_file: str = ""
+    # Operator-supplied key file. When set, it is the only key file and startup never writes it.
+    secret_key_file: str = ""
+    # Where a key created at startup is kept: <data_dir>/keys/secrets.key.
+    # Empty uses the SQLite file's directory, or none when the database is not a file.
+    data_dir: str = ""
+    # When true, startup creates a key only if data_dir is a different mount from /.
+    data_dir_mounted: bool = False
     # Servers a notice may be sent to besides public HTTPS. Same form as model_hosts.
     notice_hosts: str = ""
     # Optional shared secret that lets a network console ask Nyctr to collect now (a webhook).
@@ -192,9 +215,14 @@ class Settings(BaseSettings):
             if endpoint.scheme not in ("http", "https") or not endpoint.netloc or endpoint.username \
                     or endpoint.password or endpoint.query or endpoint.fragment:
                 raise ValueError("Assistant base URL must be a plain HTTP(S) URL")
-        if self.model_key_file and (not Path(self.model_key_file).is_absolute()
-                                    or not self.model_key_file.isprintable()):
-            raise ValueError("NYCTR_MODEL_KEY_FILE must be empty or an absolute file path")
+        if self.secret_key_file and (not Path(self.secret_key_file).is_absolute()
+                                     or not self.secret_key_file.isprintable()):
+            raise ValueError("NYCTR_SECRET_KEY_FILE must be empty or an absolute file path")
+        if self.data_dir:
+            if not Path(self.data_dir).is_absolute() or not self.data_dir.isprintable():
+                raise ValueError("NYCTR_DATA_DIR must be empty or an absolute directory path")
+        else:
+            self.data_dir = _sqlite_data_dir(self.database_url)
         _ = self.model_origins  # refuses an entry that is not a server, so a typing mistake stops the start
         _ = self.notice_origins
         if self.mode == "demo" and self.oidc_issuer:

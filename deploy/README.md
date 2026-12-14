@@ -17,36 +17,53 @@ publishes versioned multi-platform images with SBOM/provenance metadata after
 its release checks pass. Use a digest from a completed publication; the presence
 of the workflow does not imply that a public release image already exists.
 
-## Offline model credential keys
+## Encryption key
 
-The image includes an offline helper for encrypting model credential bytes with
-Fernet. This storage helper does not enable API-key entry in the Model card;
-the card still takes server secret references. Reference-only installations need
-no key file or extra volume.
+The image includes a helper for a Fernet key file. Typing keys into the console
+is not available yet, and serving requests does not read or create a key file.
+Installations that keep using server secret references need no key file and no
+extra volume.
 
-To provision a new encryption key, build the image and initialize an explicitly
-named volume once. The command runs as UID/GID 10001 and prints no key:
+The image creates `/var/lib/nyctr` with mode 0700, owned by UID/GID 10001. It
+sets `NYCTR_DATA_DIR=/var/lib/nyctr` and `NYCTR_DATA_DIR_MOUNTED=true`.
+
+`NYCTR_SECRET_KEY_FILE` is an optional absolute path to a key file you provide,
+for example from a mounted Secret. When it is set, that file is the only one
+used. The running application never creates, replaces or writes it.
+
+To prepare one, build the image and initialize a new volume once. The command
+runs as UID/GID 10001 and prints no key:
 
 ```sh
 docker build -t nyctr:dev .
-docker volume create nyctr-model-keys
+docker volume create nyctr-keys
 docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --mount type=volume,src=nyctr-model-keys,dst=/var/lib/nyctr/model-keys \
-  --entrypoint python nyctr:dev -m nyctr.model_secrets init /var/lib/nyctr/model-keys/keyring
+  --mount type=volume,src=nyctr-keys,dst=/var/lib/nyctr \
+  --entrypoint python nyctr:dev -m nyctr.secret_key init /var/lib/nyctr/secrets.key
 ```
 
 Initialization requires an existing private directory, creates a 0600 file and
 syncs the file and directory. It refuses every existing path, including a damaged
-or partial file. Startup never creates, replaces or repairs this key. Restore a
-lost key from backup instead of initializing over an existing installation.
+or partial file, and leaves a partial file where it is.
 
-For later runtime use, mount that same volume read-only and set
-`NYCTR_MODEL_KEY_FILE=/var/lib/nyctr/model-keys/keyring`. The setting is an optional
-absolute path; startup does not read it. Do not put the key in the image, database,
-container writable layer or `/tmp`. A standalone `docker run` needs the same
-explicit volume as Compose would. Container removal preserves a named volume;
-removing the volume destroys its contents. A bind directory must already belong
-to UID/GID 10001 with mode 0700; mounting it hides the image's owned directory.
+When `NYCTR_SECRET_KEY_FILE` is empty, a created key is kept at
+`<NYCTR_DATA_DIR>/keys/secrets.key`. Outside the image, `NYCTR_DATA_DIR` is the
+SQLite file's directory, or empty when the database is not a file.
+`NYCTR_DATA_DIR_MOUNTED` defaults to false outside the image. Creation is refused
+when saved secrets already exist, when the directory is not writable, and when
+`NYCTR_DATA_DIR_MOUNTED` is true unless the directory is on a different device
+from `/`. A read-only root with no volume there gets no key. Two processes end
+up with one file. A second process waits until that file is finished, and both
+read it. Only the process that wrote it asks for a backup. A damaged file is
+never overwritten.
+
+For later runtime use of a file you prepared, mount that volume read-only and set
+`NYCTR_SECRET_KEY_FILE=/var/lib/nyctr/secrets.key`. Do not put the key in the
+image, the database, the container writable layer or `/tmp`. A standalone
+`docker run` needs the same explicit volume. Removing a container keeps a named
+volume; removing the volume destroys it. A new named volume keeps the image
+directory's mode 0700 and UID/GID 10001. A bind directory must already belong to
+UID/GID 10001 with mode 0700.
 
 Key files contain one to three distinct generated Fernet keys, one per line,
 with an optional final newline. The first encrypts; all can decrypt. Reads are

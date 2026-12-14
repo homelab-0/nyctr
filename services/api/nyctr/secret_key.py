@@ -1,0 +1,411 @@
+"""Protected file key for saved secrets. Startup creates one generated key file."""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import os
+import re
+import stat
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+
+FILE_LIMIT = 4096
+PAYLOAD_LIMIT = 8192
+TOKEN_LIMIT = 12000
+DEMO = "Saved keys are off in the demo."
+FROM_SERVER = "Key from the server"
+SERVER_UNREADABLE = "The key file the server provides can't be read. Ask whoever runs Nyctr to restore it."
+DIFFERENT_KEY = ("These saved keys were locked with a different key. "
+                 "Restore the matching key file, or remove the saved keys and type them again.")
+DAMAGED = "Nyctr's key file is damaged. Move it away so Nyctr can make a new one, or restore it from backup."
+UNREADABLE = "Nyctr's key file can't be read. Check its owner and permissions, or restore it from backup."
+UNSYNCED = ("Nyctr could not finish saving its key. Leave the file in place and check the disk, "
+            "or restore it from backup.")
+MISSING_KEY = "The key that unlocks saved keys is missing. Restore it from your backup. Nothing was sent."
+NOWHERE = "Nyctr has nowhere lasting to keep its key. Mount a volume at /var/lib/nyctr, or provide a key file."
+MADE = "Nyctr made its key. Back it up with the database."
+
+
+class KeyUnavailable(ValueError):
+    """A fixed refusal that discloses neither the path nor key material."""
+
+    def __init__(self):
+        super().__init__("The encryption key is unavailable. Restore a protected key file and try again.")
+
+
+def _path(path: str | Path) -> Path:
+    name = Path(path)
+    if not name.is_absolute() or "\x00" in str(name):
+        raise KeyUnavailable()
+    return name
+
+
+def _owned(info: os.stat_result) -> bool:
+    return info.st_uid in {0, os.geteuid()}
+
+
+def read_keyring(path: str | Path) -> MultiFernet:
+    """Read 1 to 3 canonical Fernet keys from a protected regular file, without caching.
+
+    Operator-controlled projected symlinks are supported. Check the opened target
+    descriptor; nonblocking open prevents a FIFO from waiting for a writer.
+    """
+    try:
+        with os.fdopen(os.open(_path(path), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or not _owned(info) or info.st_mode & 0o027:
+                raise KeyUnavailable()
+            if info.st_mode & stat.S_IRGRP and info.st_gid not in {os.getegid(), *os.getgroups()}:
+                raise KeyUnavailable()
+            if info.st_size > FILE_LIMIT:
+                raise KeyUnavailable()
+            raw = source.read(FILE_LIMIT + 1)
+        keys = raw.removesuffix(b"\n").split(b"\n")
+        if len(raw) > FILE_LIMIT or not 1 <= len(keys) <= 3 or len(set(keys)) != len(keys):
+            raise KeyUnavailable()
+        for key in keys:
+            if not re.fullmatch(rb"[A-Za-z0-9_-]{43}=", key):
+                raise KeyUnavailable()
+            if base64.urlsafe_b64encode(base64.urlsafe_b64decode(key)) != key:
+                raise KeyUnavailable()
+        return MultiFernet([Fernet(key) for key in keys])
+    except (OSError, ValueError, TypeError):
+        raise KeyUnavailable() from None
+
+
+def seal(payload: bytes, path: str | Path) -> bytes:
+    """Encrypt bounded bytes with the file's first key. No file is changed."""
+    try:
+        if not isinstance(payload, bytes) or not 1 <= len(payload) <= PAYLOAD_LIMIT:
+            raise KeyUnavailable()
+        return read_keyring(path).encrypt(payload)
+    except (OSError, TypeError, ValueError):
+        raise KeyUnavailable() from None
+
+
+def unseal(token: bytes, path: str | Path) -> bytes:
+    """Authenticate and decrypt bounded bytes, with no token age limit or fallback."""
+    try:
+        if not isinstance(token, bytes) or not 1 <= len(token) <= TOKEN_LIMIT:
+            raise KeyUnavailable()
+        payload = read_keyring(path).decrypt(token)
+        if not 1 <= len(payload) <= PAYLOAD_LIMIT:
+            raise KeyUnavailable()
+        return payload
+    except (OSError, InvalidToken, TypeError, ValueError):
+        raise KeyUnavailable() from None
+
+
+def _initialize_at(dir_fd: int, name: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    with os.fdopen(descriptor, "wb") as target:
+        os.fchmod(target.fileno(), 0o600)
+        target.write(Fernet.generate_key() + b"\n")
+        target.flush()
+        os.fsync(target.fileno())
+    os.fsync(dir_fd)
+
+
+def initialize(path: str | Path) -> None:
+    """Create one key once in an existing private directory and sync it durably.
+
+    Directory-relative exclusive creation refuses symlinks and concurrent losers.
+    A partial file after interruption stays in place for explicit operator recovery.
+    """
+    try:
+        name = _path(path)
+        directory = os.open(name.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(directory)
+            if not _owned(info) or info.st_mode & 0o077:
+                raise KeyUnavailable()
+            _initialize_at(directory, name.name)
+        finally:
+            os.close(directory)
+    except (OSError, ValueError, TypeError):
+        raise KeyUnavailable() from None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the explicit initializer, printing only fixed messages even on bad input."""
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 2 or args[0] != "init":
+        print("Usage: python -m nyctr.secret_key init ABSOLUTE_PATH", file=sys.stderr)
+        return 2
+    try:
+        initialize(args[1])
+    except KeyUnavailable as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
+    print("Key file created.")
+    return 0
+
+@dataclass(frozen=True)
+class Decision:
+    state: str
+    message: str = ""
+    source: str = ""
+    location: str = ""
+    attention: str = ""
+    action: str = ""
+
+def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, generated_file: str,
+           generated_present: bool, generated_usable: bool, check: str, secrets_open: bool,
+           secret_count: int, data_dir: str, require_mount: bool, mounted: bool, writable: bool) -> Decision:
+    """Choose the startup condition from facts already gathered. No file or database is opened."""
+    if demo:
+        return Decision(state="demo", message=DEMO)
+    if check not in {"none", "matches", "mismatch"}:
+        raise ValueError("check must be none, matches or mismatch")
+    if operator_file:
+        if operator_usable and secrets_open and check != "mismatch":
+            return Decision(state="ready", message=FROM_SERVER, source="server", location=operator_file)
+        return Decision(state="locked", message=SERVER_UNREADABLE, source="server", location=operator_file)
+    if generated_present:
+        if generated_usable and secrets_open and check != "mismatch":
+            return Decision(state="ready", message=generated_file, source="generated", location=generated_file)
+        if generated_usable:
+            message = DIFFERENT_KEY
+        elif secret_count == 0:
+            message = DAMAGED
+        else:
+            message = UNREADABLE
+        return Decision(state="locked", message=message, source="generated", location=generated_file)
+    if secret_count != 0:
+        return Decision(state="locked", message=MISSING_KEY, source="generated", location=generated_file)
+    if not data_dir or (require_mount and not mounted) or not writable:
+        return Decision(state="unavailable", message=NOWHERE, location=generated_file)
+    return Decision(state="create", source="generated", location=generated_file, action="create")
+
+def _separate_mount(data_dir: str) -> bool:
+    try:
+        current = Path(data_dir)
+        while True:
+            try:
+                info = os.lstat(current)
+            except OSError:
+                if current.parent == current:
+                    return False
+                current = current.parent
+                continue
+            break
+        return not stat.S_ISLNK(info.st_mode) and info.st_dev != os.lstat("/").st_dev
+    except OSError:
+        return False
+
+def _can_keep(data_dir: str) -> bool:
+    data = Path(data_dir)
+    keys = data / "keys"
+    try:
+        if data.is_symlink():
+            return False
+        if data.exists():
+            info = os.lstat(data)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or (info.st_mode & 0o022 and info.st_uid != os.geteuid())):
+                return False
+        if keys.is_symlink():
+            return False
+        if keys.exists():
+            return keys.is_dir() and os.access(keys, os.W_OK | os.X_OK)
+        if data.exists():
+            return os.access(data, os.W_OK | os.X_OK)
+        anchor = data.parent
+        while not anchor.exists():
+            if anchor.parent == anchor:
+                return False
+            anchor = anchor.parent
+        return anchor.is_dir() and not anchor.is_symlink() and os.access(anchor, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+def _generated_facts(path: Path) -> tuple[bool, bool]:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False, False
+    if not stat.S_ISREG(info.st_mode):
+        return True, False
+    try:
+        read_keyring(path)
+    except KeyUnavailable:
+        return True, False
+    return True, True
+
+def _mkdir_private(parent_fd: int, name: str) -> None:
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        info = os.lstat(name, dir_fd=parent_fd)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise KeyUnavailable() from None
+        os.fsync(parent_fd)
+        return
+    os.chmod(name, 0o700, dir_fd=parent_fd, follow_symlinks=False)
+    info = os.lstat(name, dir_fd=parent_fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise KeyUnavailable()
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.fsync(parent_fd)
+
+def _sync_published(path: Path) -> bool:
+    try:
+        for target, flags in ((path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC),
+                              (path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)):
+            descriptor = os.open(target, flags)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except OSError:
+        return False
+    return True
+
+def _finish_create(keys_fd: int, path: Path) -> bool:
+    info = os.fstat(keys_fd)
+    if not _owned(info) or info.st_mode & 0o077:
+        raise KeyUnavailable()
+    for attempt in range(5):
+        try:
+            found = os.lstat(path.name, dir_fd=keys_fd)
+        except FileNotFoundError:
+            found = None
+        if found is not None and not stat.S_ISREG(found.st_mode):
+            raise KeyUnavailable()
+        if found is None:
+            try:
+                _initialize_at(keys_fd, path.name)
+            except FileExistsError:
+                pass
+            else:
+                read_keyring(path)
+                return True
+        else:
+            try:
+                read_keyring(path)
+                return False
+            except KeyUnavailable:
+                pass
+        if attempt == 4:
+            raise KeyUnavailable()
+        time.sleep(0.2)
+
+def _lock_shared(data_dir: str):
+    """Shared lock on an existing data directory, so a writer can finish before we judge the file."""
+    try:
+        descriptor = os.open(data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+    except OSError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+def _create_exclusive(path: Path) -> bool:
+    keys = path.parent
+    data = keys.parent
+    anchor = data.parent
+    if not anchor.is_dir():
+        raise KeyUnavailable()
+    anchor_fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(anchor_fd, fcntl.LOCK_EX)
+        try:
+            _mkdir_private(anchor_fd, data.name)
+            data_fd = os.open(data.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=anchor_fd)
+        finally:
+            fcntl.flock(anchor_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(anchor_fd)
+    try:
+        fcntl.flock(data_fd, fcntl.LOCK_EX)
+        try:
+            _mkdir_private(data_fd, keys.name)
+            keys_fd = os.open(keys.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=data_fd)
+            try:
+                return _finish_create(keys_fd, path)
+            finally:
+                os.close(keys_fd)
+        finally:
+            fcntl.flock(data_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(data_fd)
+
+def _durable(decision: Decision, *, secret_count: int) -> Decision:
+    if decision.state != "ready" or decision.source != "generated" or not decision.location:
+        return decision
+    if _sync_published(Path(decision.location)):
+        return decision
+    message = DAMAGED if secret_count == 0 else UNSYNCED
+    return Decision(state="locked", message=message, source="generated", location=decision.location)
+
+def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: bool, secret_count: int,
+            check: str, secrets_open: bool) -> Decision:
+    if demo:
+        return decide(demo=True, operator_file=operator_file, operator_usable=None, generated_file="",
+                      generated_present=False, generated_usable=False, check="none", secrets_open=True,
+                      secret_count=secret_count, data_dir="", require_mount=False, mounted=False, writable=False)
+    operator_usable = None
+    if operator_file:
+        try:
+            read_keyring(operator_file)
+            operator_usable = True
+        except KeyUnavailable:
+            operator_usable = False
+    generated = str(Path(data_dir) / "keys" / "secrets.key") if data_dir else ""
+    generated_present, generated_usable = (False, False)
+    held = _lock_shared(data_dir) if data_dir and not operator_file and os.path.isabs(data_dir) else None
+    try:
+        if generated and not operator_file:
+            generated_present, generated_usable = _generated_facts(Path(generated))
+        mounted = bool(data_dir) and not operator_file and require_mount and _separate_mount(data_dir)
+        writable = bool(data_dir) and not operator_file and _can_keep(data_dir)
+    finally:
+        if held is not None:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            os.close(held)
+    if generated and not operator_file and generated_present and not generated_usable and secret_count == 0:
+        for _attempt in range(5):
+            time.sleep(0.2)
+            generated_present, generated_usable = _generated_facts(Path(generated))
+            if generated_usable or not generated_present:
+                break
+    decision = decide(demo=False, operator_file=operator_file, operator_usable=operator_usable,
+                      generated_file=generated, generated_present=generated_present,
+                      generated_usable=generated_usable, check=check, secrets_open=secrets_open,
+                      secret_count=secret_count, data_dir=data_dir, require_mount=require_mount,
+                      mounted=mounted, writable=writable)
+    if decision.action != "create":
+        return _durable(decision, secret_count=secret_count)
+    if not Path(data_dir).is_absolute():
+        return Decision(state="unavailable", message=NOWHERE, location=generated)
+    path = Path(generated)
+    try:
+        wrote = _create_exclusive(path)
+    except (OSError, KeyUnavailable):
+        present, usable = _generated_facts(path)
+        if present and usable and _sync_published(path):
+            return Decision(state="ready", message=str(path), source="generated", location=str(path),
+                            attention=MADE)
+        if present:
+            return Decision(state="locked", message=DAMAGED, source="generated", location=str(path))
+        return Decision(state="unavailable", message=NOWHERE, location=str(path))
+    return _durable(Decision(state="ready", message=str(path), source="generated", location=str(path),
+                             attention=MADE if wrote else ""), secret_count=secret_count)
+
+if __name__ == "__main__":
+    raise SystemExit(main())
