@@ -4,13 +4,30 @@ import { failureText } from '../lib/schedule';
 import type { ModelConnection, ModelTest, TraceStyle } from '../types';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
 
-/** Each way to trace calls, in the words the list shows. */
+/** Each way to trace calls, in the words the list shows. `proxy` and `proxy_body` send the same request. */
 const TRACE: Record<TraceStyle, string> = {
   off: 'Off: nothing extra is sent',
   standard: 'A trace number only',
-  proxy: 'For a tracing proxy: what each call is for',
-  proxy_body: 'For a tracing proxy, also inside the request',
+  proxy: 'For a tracing proxy, inside the request',
+  proxy_body: 'For a tracing proxy, inside the request',
 };
+
+/** One line for `proxy` and `proxy_body`. The value stays whichever of the two was saved. */
+function traceChoices(styles: readonly TraceStyle[], current: TraceStyle) {
+  const choices: { value: TraceStyle; label: string }[] = [];
+  let showedBody = false;
+  for (const style of styles) {
+    if (style === 'proxy' || style === 'proxy_body') {
+      if (showedBody) continue;
+      showedBody = true;
+      const value: TraceStyle = current === 'proxy' || current === 'proxy_body' ? current : 'proxy';
+      choices.push({ value, label: TRACE.proxy });
+    } else {
+      choices.push({ value: style, label: TRACE[style] });
+    }
+  }
+  return choices;
+}
 
 /** What one test found, in plain words. Nothing the endpoint said is shown. */
 function testText({ outcome, status }: ModelTest): string {
@@ -174,7 +191,7 @@ export function ModelPanel() {
           <Field
             label="Tracing"
             hint={
-              'A trace lets a tracing proxy in front of the model group calls and review them. It says what a call is for and which Nyctr version sent it, never a person, a device or the key.' +
+              'A trace lets a tracing proxy in front of the model group calls and review them. It says what a call is for and which Nyctr version sent it, never a person, a device or the key. When tracing is for a proxy, those details go in the request.' +
               (now.source === 'deployment'
                 ? ' The choice shown was set on the server (NYCTR_AI_TRACE). Saving keeps it unless you pick another.'
                 : '')
@@ -185,9 +202,9 @@ export function ModelPanel() {
               value={draft.trace}
               onChange={(e) => edit({ trace: e.target.value as TraceStyle })}
             >
-              {now.styles.map((style) => (
-                <option key={style} value={style}>
-                  {TRACE[style]}
+              {traceChoices(now.styles, draft.trace).map((choice) => (
+                <option key={choice.value} value={choice.value}>
+                  {choice.label}
                 </option>
               ))}
             </select>

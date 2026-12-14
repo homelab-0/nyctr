@@ -58,9 +58,9 @@ describe('the Model card in Setup', () => {
     expect([...tracing.options].map((option) => option.text)).toEqual([
       'Off: nothing extra is sent',
       'A trace number only',
-      'For a tracing proxy: what each call is for',
-      'For a tracing proxy, also inside the request',
+      'For a tracing proxy, inside the request',
     ]);
+    expect(tracing.value).toBe('proxy');
     await user.selectOptions(tracing, 'standard');
     await user.clear(await field(/^Time limit/));
     await user.type(await field(/^Time limit/), '30');
@@ -117,6 +117,27 @@ describe('the Model card in Setup', () => {
       trace: 'off',
     });
     expect(button('Save').disabled).toBe(true);
+  });
+
+  it('keeps a saved proxy_body choice, and shows it as tracing inside the request', async () => {
+    const { calls, user } = open(modelConnected({ trace: 'proxy_body' }), {
+      outcome: 'reachable',
+      status: null,
+    });
+    const tracing = (await field(/^Tracing/)) as unknown as HTMLSelectElement;
+    expect(tracing.value).toBe('proxy_body');
+    expect(tracing.selectedOptions[0].text).toBe('For a tracing proxy, inside the request');
+    expect([...tracing.options].map((option) => option.value)).toEqual([
+      'off',
+      'standard',
+      'proxy_body',
+    ]);
+    await user.type(await field(/^Model/), '-2');
+    await user.click(button('Save'));
+    expect(await screen.findByText(/^Saved\. Press Test/)).toBeDefined();
+    expect(calls.find((call) => call.method === 'PUT')?.body).toMatchObject({
+      trace: 'proxy_body',
+    });
   });
 
   it('says a saved setting that cannot be read must be saved again, not that no model is connected', async () => {

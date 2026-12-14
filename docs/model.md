@@ -78,29 +78,38 @@ the proxy hold the real provider's key. Allow the proxy in
 `NYCTR_MODEL_HOSTS` (in full if it is on plain HTTP or its own port), give Nyctr the proxy's own key as a `NYCTR_MODEL_SECRET_*`,
 and connect it in the console.
 
-Nyctr describes each call in request headers, never in the body by default,
-because an endpoint ignores a header it does not know. The card's **Tracing**
-choice sets how much. A connection saved in the console is traced for a tracing
-proxy unless the administrator picks otherwise. The server's own settings are
-not traced unless `NYCTR_AI_TRACE` is set to `standard`, `proxy` or `proxy_body`
+Nyctr describes each call in the request. The card's **Tracing** choice sets
+how much. A connection saved in the console is traced for a tracing proxy
+unless the administrator picks otherwise. The server's own settings are not
+traced unless `NYCTR_AI_TRACE` is set to `standard`, `proxy` or `proxy_body`
 (`assistant.trace` in the Helm chart); the default there is `off`:
 
 | Choice | What is sent |
 | --- | --- |
-| Off | No trace header. |
+| Off | No trace header and no `metadata`. |
 | A trace number only | `traceparent`, the W3C header, with a new 32-hex trace id per call. |
-| For a tracing proxy (offered when saving in the console) | `traceparent`, and the fields below as the headers one common open-source proxy reads. |
-| Also inside the request | The same, and the same fields in the body's `metadata` object, for a proxy that reads only the body. Some endpoints reject a body field they do not know, so use it only with a proxy that takes it. |
+| For a tracing proxy, inside the request | `traceparent`, and the fields below in the body's `metadata` object. |
 
-| Field | Header | Value |
+`proxy` and `proxy_body` send the same request. A setting saved under either
+name still loads after an upgrade. Nyctr does not rewrite it, and the
+administrator does not have to save it again. The card shows one line for both.
+
+No header Nyctr adds has an underscore in its name. A gateway in front of the
+proxy rejects or drops such a header before the proxy sees the call: Envoy
+answers HTTP 400 (`http1.unexpected_underscore`), and nginx drops the header
+in its usual setup. The fields therefore go in `metadata`. A tracing proxy
+that records calls from that object reads these names. LiteLLM does, and
+passes them to Langfuse.
+
+| Field | Name in `metadata` | Value |
 | --- | --- | --- |
-| Trace id | `langfuse_trace_id` | The trace id in `traceparent`. |
-| What the call is for | `langfuse_trace_name` | `nyctr.question`, `nyctr.explanation`, `nyctr.test`, or `nyctr.analysis` for a verdict on a blocked name. |
-| What it is about | `langfuse_session_id` | `finding:` and 16 hex characters of a keyed digest of the finding's id, so calls about one finding group together. Absent when a call is about nothing in particular. |
-| The rest | `langfuse_trace_metadata` | JSON: `nyctr_version`, `prompt_version`, `purpose`, `subject_kind`, `mode`. |
-| Version | `langfuse_trace_release` | The Nyctr version. |
+| Trace id | `trace_id` | The trace id in `traceparent`. |
+| What the call is for | `trace_name` | `nyctr.question`, `nyctr.explanation`, `nyctr.test`, or `nyctr.analysis` for a verdict on a blocked name. |
+| What it is about | `session_id` | `finding:` and 16 hex characters of a keyed digest of the finding's id, so calls about one finding group together. Absent when a call is about nothing in particular. |
+| The rest | `trace_metadata` | An object: `nyctr_version`, `prompt_version`, `purpose`, `subject_kind`, `mode`. |
+| Version | `trace_release` | The Nyctr version. |
 
-The header names are that proxy's and sit in one table in `nyctr/model.py`;
+The field names sit in one table in `nyctr/model.py`.
 Nyctr does not know or care which proxy is there. Nothing about a person or a
 device is in a trace: no name, email, device name, hardware or network address,
 and never the key. An id is sent as a keyed digest (HMAC-SHA256) because ids
