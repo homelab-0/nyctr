@@ -25,8 +25,9 @@ endpoint and key: the model is off, and says so, until it is saved again.
 
 Every call to the model goes through `call`. When tracing is on it sends
 `traceparent`. For a proxy style it also puts the trace fields in the body's
-`metadata`. No header name contains an underscore. Nothing about a person or a
-device goes in them: the purpose is one of a fixed set, and
+`metadata`. A connection saved in the console that names no style sends a
+trace number only. No header name contains an underscore. Nothing about a
+person or a device goes in them: the purpose is one of a fixed set, and
 what the call is about is named by a keyed digest of its id, never by the id.
 The key is this installation's own, made at start-up and kept in the settings
 table. A call only reads it. Without a key a digest could be matched against
@@ -107,7 +108,7 @@ class Connection(BaseModel):
     endpoint: str
     model: str
     secret_ref: str = ""
-    trace: str = "proxy"
+    trace: str = "standard"
     timeout_seconds: StrictInt = SECONDS[2]
 
 
@@ -115,13 +116,14 @@ class Connection(BaseModel):
 class InForce:
     """The connection that applies now. `source` is console, deployment or none.
 
-    `trace` here is what a saved connection gets when it names none. The
-    server's own settings bring theirs, which is off unless the operator set it.
+    `trace` here is what a saved connection gets when it names none: a trace
+    number only. The server's own settings bring theirs, which is off unless
+    the operator set it.
     """
     endpoint: str = ""
     model: str = ""
     secret_ref: str = ""
-    trace: str = "proxy"
+    trace: str = "standard"
     timeout_seconds: float = SECONDS[2]
     source: str = "none"
 

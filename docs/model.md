@@ -79,16 +79,18 @@ the proxy hold the real provider's key. Allow the proxy in
 and connect it in the console.
 
 Nyctr describes each call in the request. The card's **Tracing** choice sets
-how much. A connection saved in the console is traced for a tracing proxy
-unless the administrator picks otherwise. The server's own settings are not
-traced unless `NYCTR_AI_TRACE` is set to `standard`, `proxy` or `proxy_body`
-(`assistant.trace` in the Helm chart); the default there is `off`:
+how much. A new connection saved in the console sends a trace number only
+unless the administrator picks otherwise. A setting already saved as `proxy`
+or `proxy_body` still sends the fields in the body's `metadata`. The server's
+own settings are not traced unless `NYCTR_AI_TRACE` is set to `standard`,
+`proxy` or `proxy_body` (`assistant.trace` in the Helm chart); the default
+there is `off`:
 
 | Choice | What is sent |
 | --- | --- |
 | Off | No trace header and no `metadata`. |
 | A trace number only | `traceparent`, the W3C header, with a new 32-hex trace id per call. |
-| For a tracing proxy, inside the request | `traceparent`, and the fields below in the body's `metadata` object. |
+| Only for a tracing proxy, inside the request | `traceparent`, and the fields below in the body's `metadata` object. Choose this only when a tracing proxy such as LiteLLM sits in front of the model, because some endpoints refuse a request field they do not know. Otherwise choose a trace number only. |
 
 `proxy` and `proxy_body` send the same request. A setting saved under either
 name still loads after an upgrade. Nyctr does not rewrite it, and the

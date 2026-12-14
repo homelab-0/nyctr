@@ -112,7 +112,8 @@ assistant:
   existingSecret: ""
   apiKeyKey: api-key
   # How calls to baseUrl are traced: off, standard, proxy or proxy_body. Off sends
-  # no trace header. A model connected in the Console carries its own choice.
+  # no trace header. proxy and proxy_body also put the other trace fields in the
+  # request body's metadata. A model connected in the Console carries its own choice.
   trace: "off"
   # An administrator can also connect the model in the Console (Setup, This
   # installation), within these two lists. hosts: servers a model endpoint may

@@ -8,8 +8,10 @@ import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from 
 const TRACE: Record<TraceStyle, string> = {
   off: 'Off: nothing extra is sent',
   standard: 'A trace number only',
-  proxy: 'For a tracing proxy, inside the request',
-  proxy_body: 'For a tracing proxy, inside the request',
+  proxy:
+    'Only for a tracing proxy, inside the request. Some endpoints refuse a field they do not know.',
+  proxy_body:
+    'Only for a tracing proxy, inside the request. Some endpoints refuse a field they do not know.',
 };
 
 /** One line for `proxy` and `proxy_body`. The value stays whichever of the two was saved. */
@@ -51,7 +53,7 @@ type Draft = Pick<
 >;
 /**
  * The form as it opens: what is in force, tracing included, so the list never reads as on when
- * nothing is traced. With no model anywhere the server offers the style for a tracing proxy.
+ * nothing is traced. With no model anywhere the server offers a trace number only.
  */
 const draftOf = (now: ModelConnection): Draft => ({
   endpoint: now.endpoint,
@@ -191,7 +193,7 @@ export function ModelPanel() {
           <Field
             label="Tracing"
             hint={
-              'A trace lets a tracing proxy in front of the model group calls and review them. It says what a call is for and which Nyctr version sent it, never a person, a device or the key. When tracing is for a proxy, those details go in the request.' +
+              'A trace lets a tracing proxy in front of the model group calls and review them. It says what a call is for and which Nyctr version sent it, never a person, a device or the key. Choose a tracing proxy only when a tracing proxy such as LiteLLM sits in front of the model, because some endpoints refuse a request field they do not know. Otherwise choose A trace number only.' +
               (now.source === 'deployment'
                 ? ' The choice shown was set on the server (NYCTR_AI_TRACE). Saving keeps it unless you pick another.'
                 : '')

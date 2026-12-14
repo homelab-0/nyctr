@@ -490,13 +490,14 @@ def test_an_administrator_saves_the_model_and_the_change_is_audited_without_the_
             "editable": True,
             "styles": ["off", "standard", "proxy", "proxy_body"], "seconds": [5, 120],
             "hosts": ["https://first.example", "https://llm.example", "https://proxy.internal.example"]}
-        # No trace style is named: a connection saved in the console is traced for a proxy unless it says otherwise.
+        # No trace style is named: a connection saved in the console sends a trace number only.
         unnamed = {key: value for key, value in GOOD.items() if key != "trace"}
+        saved_default = {**GOOD, "trace": "standard"}
         saved = client.put("/api/model", headers=headers, json={**unnamed, "endpoint": "https://llm.example/v1/"})
-        assert saved.status_code == 200 and saved.json()["trace"] == "proxy"
+        assert saved.status_code == 200 and saved.json()["trace"] == "standard"
         now = client.get("/api/model").json()
         assert now == saved.json() and (now["source"], now["key"]) == ("console", "reference")
-        assert {key: now[key] for key in GOOD} == GOOD
+        assert {key: now[key] for key in GOOD} == saved_default
         assert client.get("/api/assistant").json() == {"provider": "model", "model": "local/reasoner"}
         client.put("/api/model", headers=headers, json={**GOOD, "trace": "off", "timeout_seconds": 120})
         with app.state.session_factory() as db:
@@ -506,8 +507,8 @@ def test_an_administrator_saves_the_model_and_the_change_is_audited_without_the_
         assert first.actor_id == second.actor_id and first.actor_id
         assert first.details == {"old": {"endpoint": "https://first.example/v1", "model": "first", "secret_ref": "",
                                          "trace": "off", "timeout_seconds": 60, "source": "deployment"},
-                                 "new": GOOD}
-        assert second.details == {"old": {**GOOD, "source": "console"},
+                                 "new": saved_default}
+        assert second.details == {"old": {**saved_default, "source": "console"},
                                   "new": {**GOOD, "trace": "off", "timeout_seconds": 120}}
         assert "first-fabricated" not in client.get("/api/audit").text + saved.text
     assert endpoint.requests == []  # saving sends nothing
@@ -518,7 +519,8 @@ def test_with_no_model_anywhere_the_assistant_is_off_as_before(tmp_path, endpoin
     with TestClient(console(tmp_path)) as client:
         headers = live_signin(client)
         body = client.get("/api/model").json()
-        assert (body["connected"], body["source"], body["key"], body["endpoint"]) == (False, "none", "none", "")
+        assert (body["connected"], body["source"], body["key"], body["endpoint"], body["trace"]) == (
+            False, "none", "none", "", "standard")
         assert client.get("/api/assistant").json() == {"provider": "off", "model": ""}
         assert client.post("/api/model/test", headers=headers).status_code == 409
         asked = client.post("/api/assistant/ask", headers=headers, json=ASK)
@@ -771,6 +773,29 @@ def test_a_stored_legacy_trace_style_still_loads_and_calls(tmp_path, endpoint):
         assert meta["trace_name"] == "nyctr.test" and "session_id" not in meta
         assert request.headers["authorization"] == f"Bearer {SECRET}"
         assert SECRET not in request.content.decode()
+
+
+def test_a_stored_connection_with_no_trace_field_sends_no_metadata(tmp_path, endpoint):
+    """A row saved before tracing had a field loads as a trace number only, and is not rewritten.
+
+    A call sends no metadata.
+    """
+    app = console(tmp_path)
+    stored = {key: value for key, value in GOOD.items() if key != "trace"}
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        with app.state.session_factory() as db:
+            db.add(Setting(key=model.KEY, value=stored, updated_by="earlier"))
+            db.commit()
+        shown = client.get("/api/model").json()
+        assert (shown["trace"], shown["connected"], shown["problem"]) == ("standard", True, None)
+        assert client.post("/api/model/test", headers=headers).json()["outcome"] == "reachable"
+        with app.state.session_factory() as db:
+            assert "trace" not in db.get(Setting, model.KEY).value
+    request = endpoint.requests[-1]
+    assert all("_" not in name for name in request.headers)
+    assert set(request.headers) - PLAIN == {"traceparent"}
+    assert "metadata" not in json.loads(request.content)
 
 
 def test_the_trace_session_is_keyed_by_this_installation_alone(tmp_path, endpoint, caplog):
@@ -1129,9 +1154,10 @@ def test_only_the_model_module_builds_a_request_to_the_model():
     assert callers == {"assistant.py", "main.py", "block_analysis.py"}  # the assistant, the console's test, a verdict
     # No other module can be handed the model's address, or call it under another name, without importing it.
     assert importers == {"assistant.py", "main.py", "block_analysis.py"}
-    # Trace field names are one table in model.py. No code names a tracing product, so nothing
-    # can branch on which one is there, and no header is built from those names.
+    # Trace field names are one table in model.py. Nothing branches on a tracing product's
+    # name, and no header is built from those names. The model card names LiteLLM once, as
+    # words for the administrator.
     web = root.parents[2] / "apps" / "web" / "src"
     code = [*root.rglob("*.py"), *(path for path in web.rglob("*.ts*") if ".test." not in path.name)]
     named = {path.name: len(re.findall("langfuse|litellm", path.read_text(), re.I)) for path in code}
-    assert {name: count for name, count in named.items() if count} == {}
+    assert {name: count for name, count in named.items() if count} == {"ModelPanel.tsx": 1}
