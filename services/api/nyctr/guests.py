@@ -20,7 +20,6 @@ it issues passes, lets a waiting device on, and reads who is connected.
 
 from __future__ import annotations
 
-import os
 import secrets
 from datetime import timedelta
 from typing import Literal
@@ -31,8 +30,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import risk
-from .collection import SECRET_REF, last_gaps, parsed_date
+from .collection import last_gaps, parsed_date
 from .config import Settings
+from .connector_secret import connector_secret
 from .deps import admin, columns, get_db
 from .integrations import registry
 from .models import GuestAction, GuestPass, Integration, Observation, Resource, Sighting, User, utc, utcnow
@@ -255,7 +255,7 @@ def _target(db: Session, device_or_integration) -> tuple[Integration, str, str |
     if integration is None or site is None:
         raise HTTPException(409, "Nyctr cannot tell which site this belongs to. Collect the source first, "
                                  "or set a site on it.")
-    key = os.environ.get(integration.secret_ref) if SECRET_REF.fullmatch(integration.secret_ref or "") else None
+    key = connector_secret(integration)
     return integration, site.source_id, key
 
 

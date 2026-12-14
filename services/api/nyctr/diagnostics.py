@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import re
 from datetime import datetime
 from time import perf_counter
+from types import SimpleNamespace
 from typing import Literal
 
 from pydantic import BaseModel
 
 from . import integrations
+from .connector_secret import connector_secret
 from .integrations import registry
 from .integrations.core import (
     IntegrationError,
@@ -225,9 +225,7 @@ async def diagnose_integration(provider: str, integration_id: str, config: dict,
                    "The saved configuration meets the adapter's supported format and destination restrictions.")
     except (IntegrationError, ValueError, TypeError):
         _failed_check(checks, "configuration", "configuration")
-    api_key = None
-    if isinstance(secret_ref, str) and re.fullmatch(r"NYCTR_CONNECTOR_SECRET_[A-Z0-9_]{1,100}", secret_ref):
-        api_key = os.environ.get(secret_ref)
+    api_key = connector_secret(SimpleNamespace(secret_ref=secret_ref))
     if api_key and api_key.strip() and not any(c in api_key for c in "\r\n"):
         _set_check(checks, "secret", "passed", "secret",
                    "A server-side credential value is available. Whether the source accepts it is checked separately.")

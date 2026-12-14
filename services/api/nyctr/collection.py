@@ -7,8 +7,6 @@ analysis refreshes findings and the administrator-written guest rule is checked.
 import asyncio
 import json
 import logging
-import os
-import re
 import threading
 import time
 import uuid
@@ -19,6 +17,7 @@ from sqlalchemy import and_, delete, func, literal_column, or_, select, text, up
 from sqlalchemy.exc import OperationalError
 
 from . import retention
+from .connector_secret import SECRET_REF, connector_secret
 from .models import (
     Audit,
     DeviceLink,
@@ -34,7 +33,6 @@ from .models import (
 from .schedule import drop_retry
 from .security import audit
 
-SECRET_REF = re.compile(r"NYCTR_CONNECTOR_SECRET_[A-Z0-9_]{1,100}")
 # The longest a collection may run before it is stopped as failed. A backstop only: reading ends
 # at 60 seconds and waiting for a turn at a paced source at 120, so it is never reached in order.
 # It must stay above those two together and inside the five-minute lease on the source.
@@ -714,7 +712,7 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
             return None, "missing"
         if not SECRET_REF.fullmatch(integration.secret_ref):
             return None, "secret_ref"
-        api_key = os.environ.get(integration.secret_ref)
+        api_key = connector_secret(integration)
         if not api_key:
             return None, "secret"
         # The name that supplied the secret, and the status to put back if this read fails. An edit can
@@ -746,7 +744,7 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         db.refresh(integration)
         started = integration.sync_started_at
         if integration.secret_ref != read_ref:
-            api_key = os.environ.get(integration.secret_ref)
+            api_key = connector_secret(integration)
             if not api_key:
                 # A new secret name always leaves the source "configured"; give the lease back as that.
                 integration.status = "configured"

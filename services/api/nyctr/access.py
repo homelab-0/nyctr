@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import secrets
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -25,8 +24,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import peer, policy, presence, risk, schedule
-from .collection import SECRET_REF
 from .config import Settings
+from .connector_secret import connector_secret
 from .deps import (
     admin,
     columns,
@@ -73,9 +72,7 @@ def lease_json(row: Lease, names: dict[str, str] | None = None) -> dict:
 
 def _secret(integration: Integration) -> str | None:
     """Resolve the connector secret by its restricted reference, or None when it is not configured."""
-    if not SECRET_REF.fullmatch(integration.secret_ref or ""):
-        return None
-    return os.environ.get(integration.secret_ref) or None
+    return connector_secret(integration) or None
 
 
 def _scope(integration: Integration | None) -> str:
