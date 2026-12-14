@@ -562,6 +562,49 @@ def test_require_mount_blocks_creation_until_the_directory_is_separate(tmp_path,
     monkeypatch.setattr(storage, "_separate_mount", lambda _path: True)
     assert boot(data, require_mount=True).state == "ready" and (data / "keys" / "secrets.key").is_file()
 
+def test_tmpfs_overmount_and_a_symlinked_ancestor_do_not_create(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    real_lstat, real_read = os.lstat, Path.read_bytes
+
+    def shifted(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) != str(data):
+            return info
+        values = list(info)
+        values[2] = info.st_dev + 1
+        return os.stat_result(values)
+
+    def show(payload):
+        def read(self, *args, **kwargs):
+            if str(self) != "/proc/self/mountinfo":
+                return real_read(self, *args, **kwargs)
+            if isinstance(payload, OSError):
+                raise payload
+            return payload
+        monkeypatch.setattr(Path, "read_bytes", read)
+
+    monkeypatch.setattr(os, "lstat", shifted)
+    token = f"{os.major(real_lstat(data).st_dev + 1)}:{os.minor(real_lstat(data).st_dev + 1)}"
+    root = b"1 0 8:1 / / rw - ext4 /dev/root rw\n"
+    mounted = f"2 1 {token} / {data} rw - ".encode()
+    hidden = f"2 1 9:1 / {data} rw - ext4 /dev/disk rw\n".encode()
+    samples = (
+        mounted + b"tmpfs tmpfs rw\n",
+        mounted + b"ramfs ramfs rw\n",
+        root + hidden + mounted + b"tmpfs tmpfs rw\n",
+        mounted + b"ext4 /dev/disk rw\n" + mounted + b"tmpfs tmpfs rw\n",
+        root + f"2 1 {token} / /mnt/real/nyctr rw - tmpfs tmpfs rw\n".encode(),
+        OSError("unreadable"),
+        b"not a table\n",
+    )
+    for payload in samples:
+        show(payload)
+        assert boot(data, require_mount=True).state == "unavailable" and not (data / "keys").exists()
+    show(f"1 0 8:1 / /caf\u00e9 rw - ext4 /dev/root rw\n2 1 {token} / /data rw - ext4 /dev/data rw\n".encode())
+    assert boot(data, require_mount=True).state == "ready"
+
+
 def test_an_unsearchable_ancestor_does_not_stop_startup(tmp_path, monkeypatch):
     target = tmp_path / "hidden" / "nyctr"
     real_exists = Path.exists
