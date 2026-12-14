@@ -79,8 +79,10 @@ the proxy hold the real provider's key. Allow the proxy in
 and connect it in the console.
 
 Nyctr describes each call in the request. The card's **Tracing** choice sets
-how much. A new connection saved in the console sends a trace number only
-unless the administrator picks otherwise. A setting already saved as `proxy`
+how much. When no model is set on the server, a new connection saved in the
+console sends a trace number only unless the administrator picks otherwise.
+When the server already sets a model, the card starts from the server's trace
+choice and keeps it until the administrator changes it. A setting already saved as `proxy`
 or `proxy_body` still sends the fields in the body's `metadata`. The server's
 own settings are not traced unless `NYCTR_AI_TRACE` is set to `standard`,
 `proxy` or `proxy_body` (`assistant.trace` in the Helm chart); the default
