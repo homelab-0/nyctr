@@ -23,6 +23,7 @@ SERVER_UNREADABLE = "The key file the server provides can't be read. Ask whoever
 DIFFERENT_KEY = ("These saved keys were locked with a different key. "
                  "Restore the matching key file, or remove the saved keys and type them again.")
 DAMAGED = "Nyctr's key file is damaged. Move it away so Nyctr can make a new one, or restore it from backup."
+UNREADABLE = "Nyctr's key file can't be read. Check its owner and permissions, or restore it from backup."
 MISSING_KEY = "The key that unlocks saved keys is missing. Restore it from your backup. Nothing was sent."
 NOWHERE = "Nyctr has nowhere lasting to keep its key. Mount a volume at /var/lib/nyctr, or provide a key file."
 MADE = "Nyctr made its key. Back it up with the database."
@@ -169,53 +170,18 @@ def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, gene
     if generated_present:
         if generated_usable and secrets_open and check != "mismatch":
             return Decision(state="ready", message=generated_file, source="generated", location=generated_file)
-        message = DIFFERENT_KEY if generated_usable else DAMAGED
+        if generated_usable:
+            message = DIFFERENT_KEY
+        elif secret_count == 0:
+            message = DAMAGED
+        else:
+            message = UNREADABLE
         return Decision(state="locked", message=message, source="generated", location=generated_file)
     if secret_count != 0:
         return Decision(state="locked", message=MISSING_KEY, source="generated", location=generated_file)
     if not data_dir or (require_mount and not mounted) or not writable:
         return Decision(state="unavailable", message=NOWHERE, location=generated_file)
     return Decision(state="create", source="generated", location=generated_file, action="create")
-
-
-def _unescape_mount(field: str) -> str | None:
-    chars: list[str] = []
-    index = 0
-    while index < len(field):
-        if field[index] != "\\":
-            chars.append(field[index])
-            index += 1
-            continue
-        digits = field[index + 1:index + 4]
-        if len(digits) != 3 or any(digit not in "01234567" for digit in digits):
-            return None
-        chars.append(chr(int(digits, 8)))
-        index += 4
-    return "".join(chars)
-
-
-def _mount_fstype(path: str) -> str | None:
-    try:
-        lines = Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines()
-    except (OSError, UnicodeError):
-        return None
-    wanted = os.path.abspath(path)
-    best: str | None = None
-    best_length = -1
-    for line in lines:
-        if not line:
-            continue
-        left, separator, right = line.partition(" - ")
-        fields, tail = left.split(), right.split()
-        if not separator or len(fields) < 5 or not tail:
-            return None
-        mountpoint = _unescape_mount(fields[4])
-        if not mountpoint or not mountpoint.startswith("/"):
-            return None
-        if wanted == mountpoint or wanted.startswith(mountpoint.rstrip("/") + "/"):
-            if len(mountpoint) > best_length:
-                best, best_length = tail[0], len(mountpoint)
-    return best
 
 
 def _separate_mount(data_dir: str) -> bool:
@@ -230,12 +196,9 @@ def _separate_mount(data_dir: str) -> bool:
                 current = current.parent
                 continue
             break
-        if stat.S_ISLNK(info.st_mode) or info.st_dev == os.lstat("/").st_dev:
-            return False
+        return not stat.S_ISLNK(info.st_mode) and info.st_dev != os.lstat("/").st_dev
     except OSError:
         return False
-    fstype = _mount_fstype(str(current))
-    return bool(fstype) and fstype not in {"tmpfs", "ramfs"}
 
 
 def _can_keep(data_dir: str) -> bool:
@@ -342,6 +305,20 @@ def _finish_create(keys_fd: int, path: Path) -> bool:
         time.sleep(0.2)
 
 
+def _lock_shared(data_dir: str):
+    """Shared lock on an existing data directory, so a writer can finish before we judge the file."""
+    try:
+        descriptor = os.open(data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+    except OSError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
 def _create_exclusive(path: Path) -> bool:
     keys = path.parent
     data = keys.parent
@@ -398,10 +375,22 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
             operator_usable = False
     generated = str(Path(data_dir) / "keys" / "secrets.key") if data_dir else ""
     generated_present, generated_usable = (False, False)
-    if generated and not operator_file:
-        generated_present, generated_usable = _generated_facts(Path(generated))
-    mounted = bool(data_dir) and not operator_file and require_mount and _separate_mount(data_dir)
-    writable = bool(data_dir) and not operator_file and _can_keep(data_dir)
+    held = _lock_shared(data_dir) if data_dir and not operator_file and os.path.isabs(data_dir) else None
+    try:
+        if generated and not operator_file:
+            generated_present, generated_usable = _generated_facts(Path(generated))
+        mounted = bool(data_dir) and not operator_file and require_mount and _separate_mount(data_dir)
+        writable = bool(data_dir) and not operator_file and _can_keep(data_dir)
+    finally:
+        if held is not None:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            os.close(held)
+    if generated and not operator_file and generated_present and not generated_usable and secret_count == 0:
+        for _attempt in range(5):
+            time.sleep(0.2)
+            generated_present, generated_usable = _generated_facts(Path(generated))
+            if generated_usable or not generated_present:
+                break
     decision = decide(demo=False, operator_file=operator_file, operator_usable=operator_usable,
                       generated_file=generated, generated_present=generated_present,
                       generated_usable=generated_usable, check=check, secrets_open=secrets_open,

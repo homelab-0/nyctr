@@ -334,6 +334,7 @@ SERVER_LOCKED = storage.SERVER_UNREADABLE
 DIFFERENT = storage.DIFFERENT_KEY
 MISSING = storage.MISSING_KEY
 DAMAGED = storage.DAMAGED
+UNREADABLE = storage.UNREADABLE
 NOWHERE = storage.NOWHERE
 MADE = storage.MADE
 GENERATED = "/var/lib/nyctr/keys/secrets.key"
@@ -356,37 +357,44 @@ def classified(**overrides):
 
 
 def test_decide_covers_each_startup_condition_without_touching_files(monkeypatch):
-    def boom(*_args, **_kwargs):
-        raise AssertionError("decide touched a file")
+    calls = []
 
-    monkeypatch.setattr(os, "open", boom)
-    monkeypatch.setattr(os, "stat", boom)
-    monkeypatch.setattr(os, "lstat", boom)
-    assert classified(demo=True, secret_count=4).message == "Saved keys are off in the demo."
-    server = classified(operator_file="/run/secrets/key", operator_usable=True, check="matches",
-                        generated_present=True, generated_usable=True)
-    assert server.state == "ready" and server.source == "server" and server.location == "/run/secrets/key"
-    assert classified(operator_file="/run/secrets/key", operator_usable=True, check="none").state == "ready"
-    for overrides in (
-            {"operator_usable": False},
-            {"operator_usable": True, "check": "mismatch"},
-            {"operator_usable": True, "secrets_open": False},
-            {"operator_usable": False, "generated_present": True, "generated_usable": True}):
-        locked = classified(operator_file="/run/secrets/key", **overrides)
-        assert locked.message == SERVER_LOCKED and locked.location == "/run/secrets/key" and locked.action == ""
-    for check, open_secrets in (("matches", True), ("none", True)):
-        ready = classified(generated_present=True, generated_usable=True, check=check, secrets_open=open_secrets)
-        assert ready.state == "ready" and ready.message == GENERATED and ready.action == ""
-    assert classified(generated_present=True, generated_usable=True, check="mismatch").message == DIFFERENT
-    assert classified(generated_present=True, generated_usable=True, secrets_open=False).message == DIFFERENT
-    assert classified(generated_present=True, generated_usable=False).message == DAMAGED
-    for count in (1, 3, -1):
-        assert classified(secret_count=count, data_dir="", mounted=False, writable=False).message == MISSING
-    for overrides in ({"data_dir": "", "generated_file": ""}, {"mounted": False}, {"writable": False}):
-        assert classified(**overrides).state == "unavailable"
-    assert classified().action == "create" and classified(require_mount=False, mounted=False).action == "create"
-    with pytest.raises(ValueError):
-        classified(check="maybe")
+    def record(*_args, **_kwargs):
+        calls.append("os")
+
+    monkeypatch.setattr(os, "open", record)
+    monkeypatch.setattr(os, "stat", record)
+    monkeypatch.setattr(os, "lstat", record)
+    try:
+        assert classified(demo=True, secret_count=4).message == "Saved keys are off in the demo."
+        server = classified(operator_file="/run/secrets/key", operator_usable=True, check="matches",
+                            generated_present=True, generated_usable=True)
+        assert server.state == "ready" and server.source == "server" and server.location == "/run/secrets/key"
+        assert classified(operator_file="/run/secrets/key", operator_usable=True, check="none").state == "ready"
+        for overrides in (
+                {"operator_usable": False},
+                {"operator_usable": True, "check": "mismatch"},
+                {"operator_usable": True, "secrets_open": False},
+                {"operator_usable": False, "generated_present": True, "generated_usable": True}):
+            locked = classified(operator_file="/run/secrets/key", **overrides)
+            assert locked.message == SERVER_LOCKED and locked.location == "/run/secrets/key" and locked.action == ""
+        for check, open_secrets in (("matches", True), ("none", True)):
+            ready = classified(generated_present=True, generated_usable=True, check=check, secrets_open=open_secrets)
+            assert ready.state == "ready" and ready.message == GENERATED and ready.action == ""
+        assert classified(generated_present=True, generated_usable=True, check="mismatch").message == DIFFERENT
+        assert classified(generated_present=True, generated_usable=True, secrets_open=False).message == DIFFERENT
+        assert classified(generated_present=True, generated_usable=False).message == DAMAGED
+        assert classified(generated_present=True, generated_usable=False, secret_count=4).message == UNREADABLE
+        for count in (1, 3, -1):
+            assert classified(secret_count=count, data_dir="", mounted=False, writable=False).message == MISSING
+        for overrides in ({"data_dir": "", "generated_file": ""}, {"mounted": False}, {"writable": False}):
+            assert classified(**overrides).state == "unavailable"
+        assert classified().action == "create" and classified(require_mount=False, mounted=False).action == "create"
+        with pytest.raises(ValueError):
+            classified(check="maybe")
+    finally:
+        monkeypatch.undo()
+    assert calls == []
 
 
 def test_demo_reads_and_creates_nothing(tmp_path, monkeypatch):
@@ -457,23 +465,29 @@ def test_existing_generated_file_is_reread_and_never_replaced(tmp_path):
     for check, open_secrets in (("mismatch", True), ("matches", False)):
         locked = boot(data, secret_count=3, check=check, secrets_open=open_secrets)
         assert locked.state == "locked" and locked.message == DIFFERENT and path.read_bytes() == before
+    path.chmod(0o644)
+    loose = boot(data, secret_count=3)
+    assert loose.state == "locked" and loose.message == UNREADABLE and path.read_bytes() == before
+    path.chmod(0o600)
     path.write_bytes(b"partial")
     damaged = boot(data)
     assert damaged.state == "locked" and damaged.message == DAMAGED and path.read_bytes() == b"partial"
 
 
-def _race(data, preamble="", timeout=10):
+def _race(data, preamble="", second=None, timeout=10):
     code = (
         "import sys\nfrom nyctr.secret_key import startup, seal, unseal\n"
-        f"{preamble}sys.stdin.read(1)\n"
+        "sys.stdin.read(1)\n{intro}"
         "decision = startup(demo=False, operator_file='', data_dir=sys.argv[1], require_mount=False, "
         "secret_count=0, check='none', secrets_open=True)\n"
         "assert decision.state == 'ready', decision.message\n"
         "got = unseal(seal(b'fabricated-model-key-NEVER-A-REAL-CREDENTIAL', decision.location), decision.location)\n"
         "sys.stdout.buffer.write(decision.attention.encode() + b'\\n' + got)\n"
     )
-    processes = [subprocess.Popen([sys.executable, "-c", code, str(data)], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+    intros = (preamble, preamble if second is None else second)
+    processes = [subprocess.Popen([sys.executable, "-c", code.format(intro=intro), str(data)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                 for intro in intros]
     try:
         for process in processes:
             process.stdin.write(b"x")
@@ -499,12 +513,24 @@ def _race(data, preamble="", timeout=10):
     assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
 
 
-def test_startup_creates_one_private_key_and_leaves_it_on_the_next_start(tmp_path):
+def test_startup_creates_one_private_key_and_leaves_it_on_the_next_start(tmp_path, monkeypatch):
     data = tmp_path / "fresh"
-    previous = os.umask(0o777)
+    calls = []
+    real_umask = os.umask
+
+    def spy(mask):
+        calls.append(mask)
+        return real_umask(mask)
+
+    previous = real_umask(0o077)
+    monkeypatch.setattr(os, "umask", spy)
     try:
+        assert boot(tmp_path / "quiet").state == "ready" and calls == [] and real_umask(0o077) == 0o077
+        real_umask(0o777)
         first = boot(data)
+        assert calls == [] and real_umask(0o777) == 0o777
     finally:
+        monkeypatch.undo()
         os.umask(previous)
     path = data / "keys" / "secrets.key"
     assert first.state == "ready" and first.attention == MADE and first.location == str(path)
@@ -546,36 +572,6 @@ def test_require_mount_blocks_creation_until_the_directory_is_separate(tmp_path,
     monkeypatch.setattr(storage, "_separate_mount", lambda _path: True)
     assert boot(data, require_mount=True).state == "ready"
     assert (data / "keys" / "secrets.key").is_file()
-
-
-def test_tmpfs_ramfs_and_a_bad_mount_table_do_not_create(tmp_path, monkeypatch):
-    data = tmp_path / "data"
-    data.mkdir(mode=0o700)
-    real_lstat, real_read = os.lstat, Path.read_text
-
-    def shifted(path, *args, **kwargs):
-        info = real_lstat(path, *args, **kwargs)
-        if os.fspath(path) != str(data):
-            return info
-        values = list(info)
-        values[2] = info.st_dev + 1
-        return os.stat_result(values)
-
-    def show(text):
-        def read(self, *args, **kwargs):
-            if str(self) != "/proc/self/mountinfo":
-                return real_read(self, *args, **kwargs)
-            if isinstance(text, OSError):
-                raise text
-            return text
-        monkeypatch.setattr(Path, "read_text", read)
-
-    monkeypatch.setattr(os, "lstat", shifted)
-    root = f"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:40 / {data} rw - "
-    samples = (root + "tmpfs tmpfs rw\n", root + "ramfs ramfs rw\n", OSError("unreadable"), "not a table\n")
-    for text in samples:
-        show(text)
-        assert boot(data, require_mount=True).state == "unavailable" and not (data / "keys").exists()
 
 
 def test_an_unsearchable_ancestor_does_not_stop_startup(tmp_path, monkeypatch):
@@ -697,6 +693,15 @@ def test_two_processes_with_distinct_locks_still_read_one_file(tmp_path):
         "fcntl.flock = lambda *_a, **_k: None\n_real = Fernet.generate_key\n"
         "def _slow():\n    time.sleep(0.5)\n    return _real()\nFernet.generate_key = _slow\n"
     ))
+
+
+def test_a_reader_arriving_during_the_write_reads_the_finished_key(tmp_path):
+    _race(tmp_path / "data", timeout=15,
+          preamble=("import time\nfrom cryptography.fernet import Fernet\n"
+                    "_real = Fernet.generate_key\n"
+                    "def _slow():\n    time.sleep(1.2)\n    return _real()\n"
+                    "Fernet.generate_key = _slow\n"),
+          second="import time\ntime.sleep(0.4)\n")
 
 
 def test_data_dir_follows_the_sqlite_file_and_ignores_the_old_key_name(tmp_path, monkeypatch):
