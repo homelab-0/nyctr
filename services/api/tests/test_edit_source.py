@@ -277,7 +277,7 @@ def collect_with_an_edit_before_the_lease(source, monkeypatch):
             assert land_edit().status_code == 200
             return os.environ.get(name, default)
 
-    monkeypatch.setattr("nyctr.collection.os", type("os", (), {"environ": Environment}))
+    monkeypatch.setattr("nyctr.connector_secret.os", type("os", (), {"environ": Environment}))
     fake_collect(monkeypatch, used)
     return run_collection(client, id_), used
 

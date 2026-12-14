@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import os
 import time
 from dataclasses import dataclass
 from datetime import timedelta
@@ -46,7 +45,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .collection import SECRET_REF
+from .connector_secret import connector_secret
 from .deps import TIE_DAYS, admin, columns, get_db, identity, live_ties
 from .integrations import IntegrationError, core, registry
 from .models import Audit, DevicePresence, Integration, Resource, Setting, User, utc, utcnow
@@ -277,7 +276,7 @@ def _holders(db: Session, integration: Integration, site: Resource | None, addre
     answering. None means nobody can say: the read failed and the inventory is old.
     """
     provider = registry.find(integration.provider)
-    secret = os.environ.get(integration.secret_ref) if SECRET_REF.fullmatch(integration.secret_ref or "") else None
+    secret = connector_secret(integration)
     answer = None
     if provider and provider.client_at and secret:
         key = (integration.id, site.source_id if site is not None else None, str(address))
