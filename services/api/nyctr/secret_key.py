@@ -24,6 +24,8 @@ DIFFERENT_KEY = ("These saved keys were locked with a different key. "
                  "Restore the matching key file, or remove the saved keys and type them again.")
 DAMAGED = "Nyctr's key file is damaged. Move it away so Nyctr can make a new one, or restore it from backup."
 UNREADABLE = "Nyctr's key file can't be read. Check its owner and permissions, or restore it from backup."
+UNSYNCED = ("Nyctr could not finish saving its key. Leave the file in place and check the disk, "
+            "or restore it from backup.")
 MISSING_KEY = "The key that unlocks saved keys is missing. Restore it from your backup. Nothing was sent."
 NOWHERE = "Nyctr has nowhere lasting to keep its key. Mount a volume at /var/lib/nyctr, or provide a key file."
 MADE = "Nyctr made its key. Back it up with the database."
@@ -144,7 +146,6 @@ def main(argv: list[str] | None = None) -> int:
     print("Key file created.")
     return 0
 
-
 @dataclass(frozen=True)
 class Decision:
     state: str
@@ -153,7 +154,6 @@ class Decision:
     location: str = ""
     attention: str = ""
     action: str = ""
-
 
 def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, generated_file: str,
            generated_present: bool, generated_usable: bool, check: str, secrets_open: bool,
@@ -183,7 +183,6 @@ def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, gene
         return Decision(state="unavailable", message=NOWHERE, location=generated_file)
     return Decision(state="create", source="generated", location=generated_file, action="create")
 
-
 def _separate_mount(data_dir: str) -> bool:
     try:
         current = Path(data_dir)
@@ -200,15 +199,10 @@ def _separate_mount(data_dir: str) -> bool:
     except OSError:
         return False
 
-
 def _can_keep(data_dir: str) -> bool:
     data = Path(data_dir)
     keys = data / "keys"
     try:
-        if keys.is_symlink():
-            return False
-        if keys.exists():
-            return keys.is_dir() and os.access(keys, os.W_OK | os.X_OK)
         if data.is_symlink():
             return False
         if data.exists():
@@ -216,6 +210,11 @@ def _can_keep(data_dir: str) -> bool:
             if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
                     or (info.st_mode & 0o022 and info.st_uid != os.geteuid())):
                 return False
+        if keys.is_symlink():
+            return False
+        if keys.exists():
+            return keys.is_dir() and os.access(keys, os.W_OK | os.X_OK)
+        if data.exists():
             return os.access(data, os.W_OK | os.X_OK)
         anchor = data.parent
         while not anchor.exists():
@@ -225,7 +224,6 @@ def _can_keep(data_dir: str) -> bool:
         return anchor.is_dir() and not anchor.is_symlink() and os.access(anchor, os.W_OK | os.X_OK)
     except OSError:
         return False
-
 
 def _generated_facts(path: Path) -> tuple[bool, bool]:
     try:
@@ -240,7 +238,6 @@ def _generated_facts(path: Path) -> tuple[bool, bool]:
         return True, False
     return True, True
 
-
 def _mkdir_private(parent_fd: int, name: str) -> None:
     try:
         os.mkdir(name, 0o700, dir_fd=parent_fd)
@@ -248,6 +245,7 @@ def _mkdir_private(parent_fd: int, name: str) -> None:
         info = os.lstat(name, dir_fd=parent_fd)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise KeyUnavailable() from None
+        os.fsync(parent_fd)
         return
     os.chmod(name, 0o700, dir_fd=parent_fd, follow_symlinks=False)
     info = os.lstat(name, dir_fd=parent_fd)
@@ -259,7 +257,6 @@ def _mkdir_private(parent_fd: int, name: str) -> None:
     finally:
         os.close(descriptor)
     os.fsync(parent_fd)
-
 
 def _sync_published(path: Path) -> bool:
     try:
@@ -273,7 +270,6 @@ def _sync_published(path: Path) -> bool:
     except OSError:
         return False
     return True
-
 
 def _finish_create(keys_fd: int, path: Path) -> bool:
     info = os.fstat(keys_fd)
@@ -304,7 +300,6 @@ def _finish_create(keys_fd: int, path: Path) -> bool:
             raise KeyUnavailable()
         time.sleep(0.2)
 
-
 def _lock_shared(data_dir: str):
     """Shared lock on an existing data directory, so a writer can finish before we judge the file."""
     try:
@@ -317,7 +312,6 @@ def _lock_shared(data_dir: str):
         os.close(descriptor)
         return None
     return descriptor
-
 
 def _create_exclusive(path: Path) -> bool:
     keys = path.parent
@@ -351,14 +345,13 @@ def _create_exclusive(path: Path) -> bool:
     finally:
         os.close(data_fd)
 
-
-def _durable(decision: Decision) -> Decision:
+def _durable(decision: Decision, *, secret_count: int) -> Decision:
     if decision.state != "ready" or decision.source != "generated" or not decision.location:
         return decision
     if _sync_published(Path(decision.location)):
         return decision
-    return Decision(state="locked", message=DAMAGED, source="generated", location=decision.location)
-
+    message = DAMAGED if secret_count == 0 else UNSYNCED
+    return Decision(state="locked", message=message, source="generated", location=decision.location)
 
 def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: bool, secret_count: int,
             check: str, secrets_open: bool) -> Decision:
@@ -397,7 +390,7 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
                       secret_count=secret_count, data_dir=data_dir, require_mount=require_mount,
                       mounted=mounted, writable=writable)
     if decision.action != "create":
-        return _durable(decision)
+        return _durable(decision, secret_count=secret_count)
     if not Path(data_dir).is_absolute():
         return Decision(state="unavailable", message=NOWHERE, location=generated)
     path = Path(generated)
@@ -411,9 +404,8 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
         if present:
             return Decision(state="locked", message=DAMAGED, source="generated", location=str(path))
         return Decision(state="unavailable", message=NOWHERE, location=str(path))
-    return Decision(state="ready", message=str(path), source="generated", location=str(path),
-                    attention=MADE if wrote else "")
-
+    return _durable(Decision(state="ready", message=str(path), source="generated", location=str(path),
+                             attention=MADE if wrote else ""), secret_count=secret_count)
 
 if __name__ == "__main__":
     raise SystemExit(main())
