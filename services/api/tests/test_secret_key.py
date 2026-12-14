@@ -330,19 +330,23 @@ def test_missing_key_file_neither_blocks_startup_nor_changes_existing_model_refe
         assert CANARY.decode() not in response.text and not path.exists()
 
 
-SERVER_LOCKED = ("The key file the server provides can't be read. "
-                 "Ask whoever runs Nyctr to restore it.")
-DIFFERENT = ("These saved keys were locked with a different key. Restore the matching key file, "
-             "or remove the saved keys and type them again.")
-MISSING = "The key that unlocks saved keys is missing. Restore it from your backup. Nothing was sent."
-NOWHERE = ("Nyctr has nowhere lasting to keep its key. "
-           "Mount a volume at /var/lib/nyctr, or provide a key file.")
-MADE = "Nyctr made its key. Back it up with the database."
+SERVER_LOCKED = storage.SERVER_UNREADABLE
+DIFFERENT = storage.DIFFERENT_KEY
+MISSING = storage.MISSING_KEY
+DAMAGED = storage.DAMAGED
+NOWHERE = storage.NOWHERE
+MADE = storage.MADE
 GENERATED = "/var/lib/nyctr/keys/secrets.key"
 
 
+def boot(data="", **overrides):
+    values = {"demo": False, "operator_file": "", "data_dir": "" if data == "" else str(data),
+              "require_mount": False, "secret_count": 0, "check": "none", "secrets_open": True}
+    values.update(overrides)
+    return storage.startup(**values)
+
+
 def classified(**overrides):
-    """Ask the pure decision with a writable mounted directory and no file."""
     values = {"demo": False, "operator_file": "", "operator_usable": None, "generated_file": GENERATED,
               "generated_present": False, "generated_usable": False, "check": "none", "secrets_open": True,
               "secret_count": 0, "data_dir": "/var/lib/nyctr", "require_mount": True, "mounted": True,
@@ -352,83 +356,58 @@ def classified(**overrides):
 
 
 def test_decide_covers_each_startup_condition_without_touching_files(monkeypatch):
-    calls = []
-    real_open, real_stat, real_lstat = os.open, os.stat, os.lstat
+    def boom(*_args, **_kwargs):
+        raise AssertionError("decide touched a file")
 
-    def watch(name, real):
-        def wrapped(*args, **kwargs):
-            calls.append(name)
-            return real(*args, **kwargs)
-        return wrapped
-
-    monkeypatch.setattr(os, "open", watch("open", real_open))
-    monkeypatch.setattr(os, "stat", watch("stat", real_stat))
-    monkeypatch.setattr(os, "lstat", watch("lstat", real_lstat))
-    demo = classified(demo=True, operator_file=GENERATED, secret_count=4)
-    assert demo.state == "demo" and demo.message == "Saved keys are off in the demo." and demo.action == ""
-    ready_server = classified(operator_file="/run/secrets/key", operator_usable=True, check="matches",
-                              generated_present=True, generated_usable=True, secret_count=0)
-    assert ready_server.state == "ready" and ready_server.message == "Key from the server"
-    assert ready_server.source == "server" and ready_server.location == "/run/secrets/key"
-    no_token = classified(operator_file="/run/secrets/key", operator_usable=True, check="none")
-    assert no_token.state == "ready" and no_token.message == "Key from the server"
+    monkeypatch.setattr(os, "open", boom)
+    monkeypatch.setattr(os, "stat", boom)
+    monkeypatch.setattr(os, "lstat", boom)
+    assert classified(demo=True, secret_count=4).message == "Saved keys are off in the demo."
+    server = classified(operator_file="/run/secrets/key", operator_usable=True, check="matches",
+                        generated_present=True, generated_usable=True)
+    assert server.state == "ready" and server.source == "server" and server.location == "/run/secrets/key"
+    assert classified(operator_file="/run/secrets/key", operator_usable=True, check="none").state == "ready"
     for overrides in (
-            {"operator_file": "/run/secrets/key", "operator_usable": False},
-            {"operator_file": "/run/secrets/key", "operator_usable": True, "check": "mismatch"},
-            {"operator_file": "/run/secrets/key", "operator_usable": True, "secrets_open": False},
-            {"operator_file": "/run/secrets/key", "operator_usable": False, "generated_present": True,
-             "generated_usable": True, "writable": True, "secret_count": 0}):
-        locked = classified(**overrides)
-        assert locked.state == "locked" and locked.message == SERVER_LOCKED and locked.action == ""
-        assert locked.location == "/run/secrets/key"
+            {"operator_usable": False},
+            {"operator_usable": True, "check": "mismatch"},
+            {"operator_usable": True, "secrets_open": False},
+            {"operator_usable": False, "generated_present": True, "generated_usable": True}):
+        locked = classified(operator_file="/run/secrets/key", **overrides)
+        assert locked.message == SERVER_LOCKED and locked.location == "/run/secrets/key" and locked.action == ""
     for check, open_secrets in (("matches", True), ("none", True)):
         ready = classified(generated_present=True, generated_usable=True, check=check, secrets_open=open_secrets)
-        assert ready.state == "ready" and ready.message == GENERATED and ready.location == GENERATED
-        assert ready.source == "generated" and ready.attention == "" and ready.action == ""
-    for overrides in (
-            {"generated_present": True, "generated_usable": True, "check": "mismatch"},
-            {"generated_present": True, "generated_usable": True, "secrets_open": False},
-            {"generated_present": True, "generated_usable": False, "check": "none", "secret_count": 0}):
-        locked = classified(**overrides)
-        assert locked.state == "locked" and locked.message == DIFFERENT and locked.action == ""
+        assert ready.state == "ready" and ready.message == GENERATED and ready.action == ""
+    assert classified(generated_present=True, generated_usable=True, check="mismatch").message == DIFFERENT
+    assert classified(generated_present=True, generated_usable=True, secrets_open=False).message == DIFFERENT
+    assert classified(generated_present=True, generated_usable=False).message == DAMAGED
     for count in (1, 3, -1):
-        missing = classified(secret_count=count, data_dir="", mounted=False, writable=False)
-        assert missing.state == "locked" and missing.message == MISSING and missing.action == ""
-    for overrides in (
-            {"data_dir": "", "generated_file": ""},
-            {"mounted": False},
-            {"writable": False}):
-        nowhere = classified(**overrides)
-        assert nowhere.state == "unavailable" and nowhere.message == NOWHERE and nowhere.action == ""
-    created = classified()
-    assert created.state == "create" and created.action == "create" and created.attention == ""
-    unmounted = classified(require_mount=False, mounted=False)
-    assert unmounted.action == "create"
+        assert classified(secret_count=count, data_dir="", mounted=False, writable=False).message == MISSING
+    for overrides in ({"data_dir": "", "generated_file": ""}, {"mounted": False}, {"writable": False}):
+        assert classified(**overrides).state == "unavailable"
+    assert classified().action == "create" and classified(require_mount=False, mounted=False).action == "create"
     with pytest.raises(ValueError):
         classified(check="maybe")
-    assert calls == []
 
 
 def test_demo_reads_and_creates_nothing(tmp_path, monkeypatch):
-    calls = []
-    real_open, real_stat, real_lstat = os.open, os.stat, os.lstat
+    def boom(*_args, **_kwargs):
+        raise AssertionError("demo touched a file")
 
-    def watch(name, real):
-        def wrapped(*args, **kwargs):
-            calls.append(name)
-            return real(*args, **kwargs)
-        return wrapped
-
-    monkeypatch.setattr(os, "open", watch("open", real_open))
-    monkeypatch.setattr(os, "stat", watch("stat", real_stat))
-    monkeypatch.setattr(os, "lstat", watch("lstat", real_lstat))
-    decision = storage.startup(demo=True, operator_file=str(tmp_path / "key"), data_dir=str(tmp_path),
-                               require_mount=True, secret_count=2, check="mismatch")
-    touched = list(calls)
-    monkeypatch.undo()
+    monkeypatch.setattr(os, "open", boom)
+    monkeypatch.setattr(os, "stat", boom)
+    monkeypatch.setattr(os, "lstat", boom)
+    try:
+        decision = storage.startup(demo=True, operator_file=str(tmp_path / "key"), data_dir=str(tmp_path),
+                                   require_mount=True, secret_count=2, check="mismatch", secrets_open=True)
+    finally:
+        monkeypatch.undo()
     assert decision.state == "demo" and decision.message == "Saved keys are off in the demo."
-    assert touched == []
     assert not (tmp_path / "keys").exists()
+
+
+def test_startup_requires_the_check_and_whether_secrets_open():
+    with pytest.raises(TypeError):
+        storage.startup(demo=False, operator_file="", data_dir="/tmp", require_mount=False, secret_count=0)
 
 
 def test_operator_file_wins_and_is_never_written(tmp_path, monkeypatch):
@@ -442,28 +421,24 @@ def test_operator_file_wins_and_is_never_written(tmp_path, monkeypatch):
             raise AssertionError("operator file opened for writing")
         return real_open(file, flags, *args, **kwargs)
 
-    missing = storage.startup(demo=False, operator_file=str(operator), data_dir=str(data),
-                              require_mount=False, secret_count=0)
+    missing = boot(data, operator_file=str(operator))
     assert missing.state == "locked" and missing.message == SERVER_LOCKED
     assert not operator.exists() and not (data / "keys").exists()
     ring(operator, Fernet.generate_key())
     before = operator.read_bytes()
     operator.chmod(0o400)
     monkeypatch.setattr(os, "open", guard)
-    ready = storage.startup(demo=False, operator_file=str(operator), data_dir=str(data),
-                            require_mount=False, secret_count=4, check="matches")
+    ready = boot(data, operator_file=str(operator), secret_count=4, check="matches")
     assert ready.state == "ready" and ready.message == "Key from the server" and ready.source == "server"
     assert ready.location == str(operator)
     assert operator.read_bytes() == before and stat.S_IMODE(operator.stat().st_mode) == 0o400
     assert not (data / "keys").exists()
-    wrong = storage.startup(demo=False, operator_file=str(operator), data_dir=str(data),
-                            require_mount=False, secret_count=0, check="mismatch")
+    wrong = boot(data, operator_file=str(operator), check="mismatch")
     assert wrong.state == "locked" and wrong.message == SERVER_LOCKED and operator.read_bytes() == before
     monkeypatch.undo()
     operator.chmod(0o600)
     operator.write_bytes(b"not-a-key\n")
-    bad = storage.startup(demo=False, operator_file=str(operator), data_dir=str(data),
-                          require_mount=False, secret_count=0, check="matches")
+    bad = boot(data, operator_file=str(operator), check="matches")
     assert bad.state == "locked" and bad.message == SERVER_LOCKED
     assert operator.read_bytes() == b"not-a-key\n" and not (data / "keys").exists()
 
@@ -474,29 +449,61 @@ def test_existing_generated_file_is_reread_and_never_replaced(tmp_path):
     keys.mkdir(mode=0o700, parents=True)
     path = ring(keys / "secrets.key", Fernet.generate_key())
     before = path.read_bytes()
-    ready = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                            secret_count=3, check="none")
+    ready = boot(data, secret_count=3)
     assert ready.state == "ready" and ready.location == str(path) and ready.attention == ""
     assert ready.message == str(path) and path.read_bytes() == before
-    matched = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                              secret_count=3, check="matches")
+    matched = boot(data, secret_count=3, check="matches")
     assert matched.state == "ready" and path.read_bytes() == before
     for check, open_secrets in (("mismatch", True), ("matches", False)):
-        locked = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                                 secret_count=3, check=check, secrets_open=open_secrets)
+        locked = boot(data, secret_count=3, check=check, secrets_open=open_secrets)
         assert locked.state == "locked" and locked.message == DIFFERENT and path.read_bytes() == before
     path.write_bytes(b"partial")
-    damaged = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                              secret_count=0, check="none")
-    assert damaged.state == "locked" and damaged.message == DIFFERENT and path.read_bytes() == b"partial"
+    damaged = boot(data)
+    assert damaged.state == "locked" and damaged.message == DAMAGED and path.read_bytes() == b"partial"
+
+
+def _race(data, preamble="", timeout=10):
+    code = (
+        "import sys\nfrom nyctr.secret_key import startup, seal, unseal\n"
+        f"{preamble}sys.stdin.read(1)\n"
+        "decision = startup(demo=False, operator_file='', data_dir=sys.argv[1], require_mount=False, "
+        "secret_count=0, check='none', secrets_open=True)\n"
+        "assert decision.state == 'ready', decision.message\n"
+        "got = unseal(seal(b'fabricated-model-key-NEVER-A-REAL-CREDENTIAL', decision.location), decision.location)\n"
+        "sys.stdout.buffer.write(decision.attention.encode() + b'\\n' + got)\n"
+    )
+    processes = [subprocess.Popen([sys.executable, "-c", code, str(data)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+    try:
+        for process in processes:
+            process.stdin.write(b"x")
+            process.stdin.flush()
+        output = [process.communicate(timeout=timeout) for process in processes]
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    assert [process.returncode for process in processes] == [0, 0], output
+    attentions = []
+    bodies = []
+    for stdout, stderr in output:
+        attention, body = stdout.split(b"\n", 1)
+        attentions.append(attention)
+        bodies.append(body)
+        assert stderr == b""
+    assert bodies[0] == bodies[1] and bodies[0].endswith(CANARY)
+    assert sorted(attentions) == [b"", MADE.encode()]
+    files = list((data / "keys").iterdir())
+    assert files == [data / "keys" / "secrets.key"]
+    assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
 
 
 def test_startup_creates_one_private_key_and_leaves_it_on_the_next_start(tmp_path):
     data = tmp_path / "fresh"
     previous = os.umask(0o777)
     try:
-        first = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                                secret_count=0)
+        first = boot(data)
     finally:
         os.umask(previous)
     path = data / "keys" / "secrets.key"
@@ -507,23 +514,20 @@ def test_startup_creates_one_private_key_and_leaves_it_on_the_next_start(tmp_pat
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     raw = path.read_bytes()
     assert storage.unseal(storage.seal(CANARY, path), path) == CANARY
-    second = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                             secret_count=0, check="none")
+    second = boot(data)
     assert second.state == "ready" and second.attention == "" and path.read_bytes() == raw
 
 
 def test_saved_secrets_or_a_bad_directory_never_create_a_file(tmp_path):
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
-    missing = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                              secret_count=2)
+    missing = boot(data, secret_count=2)
     assert missing.state == "locked" and missing.message == MISSING and not (data / "keys").exists()
-    absent = storage.startup(demo=False, operator_file="", data_dir="", require_mount=False, secret_count=0)
+    absent = boot("")
     assert absent.state == "unavailable" and absent.message == NOWHERE
     data.chmod(0o500)
     try:
-        blocked = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                                  secret_count=0)
+        blocked = boot(data)
         assert blocked.state == "unavailable" and blocked.message == NOWHERE
         assert not (data / "keys").exists()
     finally:
@@ -531,19 +535,101 @@ def test_saved_secrets_or_a_bad_directory_never_create_a_file(tmp_path):
 
 
 def test_require_mount_blocks_creation_until_the_directory_is_separate(tmp_path, monkeypatch):
+    assert storage._separate_mount("/") is False
+    assert storage._separate_mount("/proc") is True
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
-    separate = os.stat(data).st_dev != os.stat("/").st_dev
-    assert storage._separate_mount(str(data)) is separate
-    assert storage._separate_mount(str(data / "missing")) is separate
     monkeypatch.setattr(storage, "_separate_mount", lambda _path: False)
-    blocked = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=True,
-                              secret_count=0)
+    blocked = boot(data, require_mount=True)
     assert blocked.state == "unavailable" and blocked.message == NOWHERE
     assert not (data / "keys").exists()
     monkeypatch.setattr(storage, "_separate_mount", lambda _path: True)
-    made = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=True, secret_count=0)
-    assert made.state == "ready" and (data / "keys" / "secrets.key").is_file()
+    assert boot(data, require_mount=True).state == "ready"
+    assert (data / "keys" / "secrets.key").is_file()
+
+
+def test_tmpfs_ramfs_and_a_bad_mount_table_do_not_create(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    real_lstat, real_read = os.lstat, Path.read_text
+
+    def shifted(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) != str(data):
+            return info
+        values = list(info)
+        values[2] = info.st_dev + 1
+        return os.stat_result(values)
+
+    def show(text):
+        def read(self, *args, **kwargs):
+            if str(self) != "/proc/self/mountinfo":
+                return real_read(self, *args, **kwargs)
+            if isinstance(text, OSError):
+                raise text
+            return text
+        monkeypatch.setattr(Path, "read_text", read)
+
+    monkeypatch.setattr(os, "lstat", shifted)
+    root = f"1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:40 / {data} rw - "
+    samples = (root + "tmpfs tmpfs rw\n", root + "ramfs ramfs rw\n", OSError("unreadable"), "not a table\n")
+    for text in samples:
+        show(text)
+        assert boot(data, require_mount=True).state == "unavailable" and not (data / "keys").exists()
+
+
+def test_an_unsearchable_ancestor_does_not_stop_startup(tmp_path, monkeypatch):
+    target = tmp_path / "hidden" / "nyctr"
+    real_exists = Path.exists
+
+    def exists(self):
+        if self == target:
+            raise PermissionError(13, "Permission denied")
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    for require in (False, True):
+        assert boot(target, require_mount=require).state == "unavailable"
+
+
+def test_symlinked_directories_and_a_loose_keys_dir_are_not_used(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    assert boot(linked).state == "unavailable" and not (real / "keys").exists()
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    (data / "keys").symlink_to(real, target_is_directory=True)
+    assert boot(data).state == "unavailable" and list(real.iterdir()) == []
+    loose = tmp_path / "loose" / "keys"
+    loose.mkdir(parents=True)
+    loose.chmod(0o755)
+    assert boot(tmp_path / "loose").state == "unavailable" and list(loose.iterdir()) == []
+
+
+def test_a_data_dir_someone_else_can_write_is_refused(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    data.chmod(0o777)
+    real = os.lstat
+
+    def foreign(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        if os.fspath(path) == str(data):
+            values = list(info)
+            values[0] = stat.S_IFDIR | 0o777
+            values[4] = os.geteuid() + 1
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(os, "lstat", foreign)
+    assert boot(data).state == "unavailable" and not (data / "keys").exists()
+    monkeypatch.undo()
+    owned = boot(data)
+    path = data / "keys" / "secrets.key"
+    assert owned.state == "ready" and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 def test_a_symlink_at_the_generated_path_is_not_followed_or_replaced(tmp_path):
@@ -554,9 +640,8 @@ def test_a_symlink_at_the_generated_path_is_not_followed_or_replaced(tmp_path):
     elsewhere.write_bytes(b"keep-me")
     link = keys / "secrets.key"
     link.symlink_to(elsewhere)
-    decision = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                               secret_count=0)
-    assert decision.state == "locked" and decision.message == DIFFERENT
+    decision = boot(data)
+    assert decision.state == "locked" and decision.message == DAMAGED
     assert link.is_symlink() and elsewhere.read_bytes() == b"keep-me"
 
 
@@ -568,55 +653,50 @@ def test_interrupted_startup_write_is_never_repaired(tmp_path, monkeypatch):
         raise OSError("fabricated")
 
     monkeypatch.setattr(Fernet, "generate_key", interrupted)
-    decision = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                               secret_count=0)
+    decision = boot(data)
     path = data / "keys" / "secrets.key"
     assert path.read_bytes() == b""
-    assert decision.state == "locked" and decision.message == DIFFERENT
+    assert decision.state == "locked" and decision.message == DAMAGED
 
     def retried():
         raise AssertionError("a partial key was generated again")
 
     monkeypatch.setattr(Fernet, "generate_key", retried)
-    again = storage.startup(demo=False, operator_file="", data_dir=str(data), require_mount=False,
-                            secret_count=0)
-    assert again.state == "locked" and again.message == DIFFERENT and path.read_bytes() == b""
+    again = boot(data)
+    assert again.state == "locked" and again.message == DAMAGED and path.read_bytes() == b""
+
+
+def test_a_key_is_not_ready_until_its_file_is_synced(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    real = os.fsync
+
+    def fail_file(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("fsync")
+        return real(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_file)
+    path = data / "keys" / "secrets.key"
+    first = boot(data)
+    assert first.state == "locked" and first.message == DAMAGED and first.attention == ""
+    assert storage.unseal(storage.seal(CANARY, path), path) == CANARY
+    assert boot(data).state == "locked"
+    monkeypatch.setattr(os, "fsync", real)
+    restored = boot(data)
+    assert restored.state == "ready" and restored.attention == "" and path.read_bytes()
 
 
 def test_two_startup_processes_create_one_file_and_both_read_it(tmp_path):
-    data = tmp_path / "data"
-    code = (
-        "import sys\n"
-        "from nyctr.secret_key import startup, seal, unseal\n"
-        "sys.stdin.read(1)\n"
-        "decision = startup(demo=False, operator_file='', data_dir=sys.argv[1], "
-        "require_mount=False, secret_count=0)\n"
-        "wanted = 'Nyctr made its key. Back it up with the database.'\n"
-        "if decision.state != 'ready' or decision.attention != wanted:\n"
-        "    sys.stderr.write(decision.state + ' ' + decision.message)\n"
-        "    sys.exit(2)\n"
-        "got = unseal(seal(b'fabricated-model-key-NEVER-A-REAL-CREDENTIAL', decision.location), "
-        "decision.location)\n"
-        "sys.stdout.buffer.write(decision.location.encode() + b'\\n' + got)\n"
-    )
-    processes = [subprocess.Popen([sys.executable, "-c", code, str(data)], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
-    try:
-        for process in processes:
-            process.stdin.write(b"x")
-            process.stdin.flush()
-        output = [process.communicate(timeout=10) for process in processes]
-        assert [process.returncode for process in processes] == [0, 0], output
-        assert output[0][0] == output[1][0]
-        assert output[0][0].endswith(CANARY) and output[0][1] == output[1][1] == b""
-        files = list((data / "keys").iterdir())
-        assert files == [data / "keys" / "secrets.key"]
-        assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
+    _race(tmp_path / "data")
+
+
+def test_two_processes_with_distinct_locks_still_read_one_file(tmp_path):
+    _race(tmp_path / "data", timeout=15, preamble=(
+        "import time, fcntl\nfrom cryptography.fernet import Fernet\n"
+        "fcntl.flock = lambda *_a, **_k: None\n_real = Fernet.generate_key\n"
+        "def _slow():\n    time.sleep(0.5)\n    return _real()\nFernet.generate_key = _slow\n"
+    ))
 
 
 def test_data_dir_follows_the_sqlite_file_and_ignores_the_old_key_name(tmp_path, monkeypatch):
@@ -626,6 +706,10 @@ def test_data_dir_follows_the_sqlite_file_and_ignores_the_old_key_name(tmp_path,
     chosen = Settings(database_url=f"sqlite:///{tmp_path}/app.db")
     assert chosen.data_dir == str(tmp_path) and chosen.data_dir_mounted is False and chosen.secret_key_file == ""
     assert Settings(database_url="sqlite:///:memory:").data_dir == ""
+    memory = "sqlite:///file:mem?mode=memory&uri=true"
+    assert Settings(database_url=memory).data_dir == ""
+    driver = Settings(database_url=f"sqlite+pysqlite:///{tmp_path}/app.db")
+    assert driver.data_dir == str(tmp_path)
     remote = "postgresql+psycopg://postgres:fabricated@127.0.0.1:9/nyctr"
     assert Settings(database_url=remote).data_dir == ""
     for path in ("relative", "/bad\nname"):

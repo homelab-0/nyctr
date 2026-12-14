@@ -1,12 +1,4 @@
-"""Protected file key for saved secrets.
-
-The ``init`` command creates a key file when an operator names a path.
-``startup`` is the only other creator, and only for ``<data_dir>/keys/secrets.key``
-when the caller says there are no saved secrets, the directory can keep a file,
-and no operator file is set. A partial or existing file is never repaired.
-Reads are not cached. This module does not open the database: the caller passes
-the secret count, the check token result and whether saved secrets open.
-"""
+"""Protected file key for saved secrets. Startup creates one generated key file."""
 
 from __future__ import annotations
 
@@ -16,6 +8,7 @@ import os
 import re
 import stat
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,14 +19,12 @@ PAYLOAD_LIMIT = 8192
 TOKEN_LIMIT = 12000
 DEMO = "Saved keys are off in the demo."
 FROM_SERVER = "Key from the server"
-SERVER_UNREADABLE = ("The key file the server provides can't be read. "
-                     "Ask whoever runs Nyctr to restore it.")
+SERVER_UNREADABLE = "The key file the server provides can't be read. Ask whoever runs Nyctr to restore it."
 DIFFERENT_KEY = ("These saved keys were locked with a different key. "
                  "Restore the matching key file, or remove the saved keys and type them again.")
-MISSING_KEY = ("The key that unlocks saved keys is missing. "
-               "Restore it from your backup. Nothing was sent.")
-NOWHERE = ("Nyctr has nowhere lasting to keep its key. "
-           "Mount a volume at /var/lib/nyctr, or provide a key file.")
+DAMAGED = "Nyctr's key file is damaged. Move it away so Nyctr can make a new one, or restore it from backup."
+MISSING_KEY = "The key that unlocks saved keys is missing. Restore it from your backup. Nothing was sent."
+NOWHERE = "Nyctr has nowhere lasting to keep its key. Mount a volume at /var/lib/nyctr, or provide a key file."
 MADE = "Nyctr made its key. Back it up with the database."
 
 
@@ -107,6 +98,17 @@ def unseal(token: bytes, path: str | Path) -> bytes:
         raise KeyUnavailable() from None
 
 
+def _initialize_at(dir_fd: int, name: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    with os.fdopen(descriptor, "wb") as target:
+        os.fchmod(target.fileno(), 0o600)
+        target.write(Fernet.generate_key() + b"\n")
+        target.flush()
+        os.fsync(target.fileno())
+    os.fsync(dir_fd)
+
+
 def initialize(path: str | Path) -> None:
     """Create one key once in an existing private directory and sync it durably.
 
@@ -120,14 +122,7 @@ def initialize(path: str | Path) -> None:
             info = os.fstat(directory)
             if not _owned(info) or info.st_mode & 0o077:
                 raise KeyUnavailable()
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-            descriptor = os.open(name.name, flags, 0o600, dir_fd=directory)
-            with os.fdopen(descriptor, "wb") as target:
-                os.fchmod(target.fileno(), 0o600)
-                target.write(Fernet.generate_key() + b"\n")
-                target.flush()
-                os.fsync(target.fileno())
-            os.fsync(directory)
+            _initialize_at(directory, name.name)
         finally:
             os.close(directory)
     except (OSError, ValueError, TypeError):
@@ -151,12 +146,6 @@ def main(argv: list[str] | None = None) -> int:
 
 @dataclass(frozen=True)
 class Decision:
-    """The startup condition and the sentence a console can show.
-
-    ``action`` is ``create`` only from ``decide``, before anything is written.
-    ``startup`` does not return that action.
-    """
-
     state: str
     message: str = ""
     source: str = ""
@@ -168,27 +157,20 @@ class Decision:
 def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, generated_file: str,
            generated_present: bool, generated_usable: bool, check: str, secrets_open: bool,
            secret_count: int, data_dir: str, require_mount: bool, mounted: bool, writable: bool) -> Decision:
-    """Choose the startup condition from facts the caller already gathered.
-
-    No file, directory or database is opened here. ``check`` is ``none``,
-    ``matches`` or ``mismatch``. ``secret_count`` is how many saved secrets the
-    caller counted. ``secrets_open`` is whether those secrets open with the key
-    the caller already tried; it is true when there were none to try.
-    """
+    """Choose the startup condition from facts already gathered. No file or database is opened."""
     if demo:
         return Decision(state="demo", message=DEMO)
     if check not in {"none", "matches", "mismatch"}:
         raise ValueError("check must be none, matches or mismatch")
     if operator_file:
-        # The operator file wins. A missing check token is not a disagreement.
         if operator_usable and secrets_open and check != "mismatch":
             return Decision(state="ready", message=FROM_SERVER, source="server", location=operator_file)
         return Decision(state="locked", message=SERVER_UNREADABLE, source="server", location=operator_file)
     if generated_present:
         if generated_usable and secrets_open and check != "mismatch":
             return Decision(state="ready", message=generated_file, source="generated", location=generated_file)
-        return Decision(state="locked", message=DIFFERENT_KEY, source="generated", location=generated_file)
-    # No file. Saved secrets mean the key is missing; never invent a replacement.
+        message = DIFFERENT_KEY if generated_usable else DAMAGED
+        return Decision(state="locked", message=message, source="generated", location=generated_file)
     if secret_count != 0:
         return Decision(state="locked", message=MISSING_KEY, source="generated", location=generated_file)
     if not data_dir or (require_mount and not mounted) or not writable:
@@ -196,18 +178,67 @@ def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, gene
     return Decision(state="create", source="generated", location=generated_file, action="create")
 
 
+def _unescape_mount(field: str) -> str | None:
+    chars: list[str] = []
+    index = 0
+    while index < len(field):
+        if field[index] != "\\":
+            chars.append(field[index])
+            index += 1
+            continue
+        digits = field[index + 1:index + 4]
+        if len(digits) != 3 or any(digit not in "01234567" for digit in digits):
+            return None
+        chars.append(chr(int(digits, 8)))
+        index += 4
+    return "".join(chars)
+
+
+def _mount_fstype(path: str) -> str | None:
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    wanted = os.path.abspath(path)
+    best: str | None = None
+    best_length = -1
+    for line in lines:
+        if not line:
+            continue
+        left, separator, right = line.partition(" - ")
+        fields, tail = left.split(), right.split()
+        if not separator or len(fields) < 5 or not tail:
+            return None
+        mountpoint = _unescape_mount(fields[4])
+        if not mountpoint or not mountpoint.startswith("/"):
+            return None
+        if wanted == mountpoint or wanted.startswith(mountpoint.rstrip("/") + "/"):
+            if len(mountpoint) > best_length:
+                best, best_length = tail[0], len(mountpoint)
+    return best
+
+
 def _separate_mount(data_dir: str) -> bool:
-    """Report whether the directory, or the ancestor that would hold it, is not on ``/``."""
-    current = Path(data_dir)
-    while not current.exists():
-        if current.parent == current:
+    try:
+        current = Path(data_dir)
+        while True:
+            try:
+                info = os.lstat(current)
+            except OSError:
+                if current.parent == current:
+                    return False
+                current = current.parent
+                continue
+            break
+        if stat.S_ISLNK(info.st_mode) or info.st_dev == os.lstat("/").st_dev:
             return False
-        current = current.parent
-    return os.stat(current).st_dev != os.stat("/").st_dev
+    except OSError:
+        return False
+    fstype = _mount_fstype(str(current))
+    return bool(fstype) and fstype not in {"tmpfs", "ramfs"}
 
 
 def _can_keep(data_dir: str) -> bool:
-    """Report whether a private keys directory can be created or already accepts a file."""
     data = Path(data_dir)
     keys = data / "keys"
     try:
@@ -218,7 +249,11 @@ def _can_keep(data_dir: str) -> bool:
         if data.is_symlink():
             return False
         if data.exists():
-            return data.is_dir() and os.access(data, os.W_OK | os.X_OK)
+            info = os.lstat(data)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or (info.st_mode & 0o022 and info.st_uid != os.geteuid())):
+                return False
+            return os.access(data, os.W_OK | os.X_OK)
         anchor = data.parent
         while not anchor.exists():
             if anchor.parent == anchor:
@@ -230,11 +265,6 @@ def _can_keep(data_dir: str) -> bool:
 
 
 def _generated_facts(path: Path) -> tuple[bool, bool]:
-    """Return whether the generated path is present and whether it is a usable key file.
-
-    Symlinks and other non-regular files count as present so creation will not
-    replace them. Their contents are not followed from this check.
-    """
     try:
         info = os.lstat(path)
     except OSError:
@@ -249,53 +279,70 @@ def _generated_facts(path: Path) -> tuple[bool, bool]:
 
 
 def _mkdir_private(parent_fd: int, name: str) -> None:
-    """Create one private directory under ``parent_fd``, or accept one that is already there.
-
-    A directory created as mode 000 cannot be opened again to correct it, so the
-    umask is cleared for the mkdir itself. An existing directory is left as it is.
-    """
     try:
-        previous = os.umask(0)
-        try:
-            os.mkdir(name, 0o700, dir_fd=parent_fd)
-        finally:
-            os.umask(previous)
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
     except FileExistsError:
         info = os.lstat(name, dir_fd=parent_fd)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise KeyUnavailable() from None
         return
+    os.chmod(name, 0o700, dir_fd=parent_fd, follow_symlinks=False)
+    info = os.lstat(name, dir_fd=parent_fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise KeyUnavailable()
     descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
     try:
-        os.fchmod(descriptor, 0o700)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
     os.fsync(parent_fd)
 
 
-def _finish_create(keys_fd: int, path: Path) -> bool:
-    """Write the key or read the one exclusive create already published. True if this call wrote it."""
+def _sync_published(path: Path) -> bool:
     try:
-        info = os.lstat(path.name, dir_fd=keys_fd)
-    except FileNotFoundError:
-        info = None
-    if info is None:
-        initialize(path)
-        read_keyring(path)
-        return True
-    if not stat.S_ISREG(info.st_mode):
+        for target, flags in ((path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC),
+                              (path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)):
+            descriptor = os.open(target, flags)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except OSError:
+        return False
+    return True
+
+
+def _finish_create(keys_fd: int, path: Path) -> bool:
+    info = os.fstat(keys_fd)
+    if not _owned(info) or info.st_mode & 0o077:
         raise KeyUnavailable()
-    read_keyring(path)
-    return False
+    for attempt in range(5):
+        try:
+            found = os.lstat(path.name, dir_fd=keys_fd)
+        except FileNotFoundError:
+            found = None
+        if found is not None and not stat.S_ISREG(found.st_mode):
+            raise KeyUnavailable()
+        if found is None:
+            try:
+                _initialize_at(keys_fd, path.name)
+            except FileExistsError:
+                pass
+            else:
+                read_keyring(path)
+                return True
+        else:
+            try:
+                read_keyring(path)
+                return False
+            except KeyUnavailable:
+                pass
+        if attempt == 4:
+            raise KeyUnavailable()
+        time.sleep(0.2)
 
 
 def _create_exclusive(path: Path) -> bool:
-    """Create the generated key, or read the winner's file if another process created it.
-
-    The parent directory is locked for the whole attempt, so the loser waits until
-    the winner has synced a finished file. A partial file is left in place.
-    """
     keys = path.parent
     data = keys.parent
     anchor = data.parent
@@ -304,9 +351,16 @@ def _create_exclusive(path: Path) -> bool:
     anchor_fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         fcntl.flock(anchor_fd, fcntl.LOCK_EX)
-        _mkdir_private(anchor_fd, data.name)
-        data_fd = os.open(data.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                          dir_fd=anchor_fd)
+        try:
+            _mkdir_private(anchor_fd, data.name)
+            data_fd = os.open(data.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=anchor_fd)
+        finally:
+            fcntl.flock(anchor_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(anchor_fd)
+    try:
+        fcntl.flock(data_fd, fcntl.LOCK_EX)
         try:
             _mkdir_private(data_fd, keys.name)
             keys_fd = os.open(keys.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -316,20 +370,21 @@ def _create_exclusive(path: Path) -> bool:
             finally:
                 os.close(keys_fd)
         finally:
-            os.close(data_fd)
+            fcntl.flock(data_fd, fcntl.LOCK_UN)
     finally:
-        fcntl.flock(anchor_fd, fcntl.LOCK_UN)
-        os.close(anchor_fd)
+        os.close(data_fd)
+
+
+def _durable(decision: Decision) -> Decision:
+    if decision.state != "ready" or decision.source != "generated" or not decision.location:
+        return decision
+    if _sync_published(Path(decision.location)):
+        return decision
+    return Decision(state="locked", message=DAMAGED, source="generated", location=decision.location)
 
 
 def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: bool, secret_count: int,
-            check: str = "none", secrets_open: bool = True) -> Decision:
-    """Apply the startup rules. Creation happens only here, and never on an operator file.
-
-    ``secret_count``, ``check`` and ``secrets_open`` come from the caller. Demo mode
-    returns without reading or creating a file. Nothing here is wired into process
-    start; the caller decides when to ask.
-    """
+            check: str, secrets_open: bool) -> Decision:
     if demo:
         return decide(demo=True, operator_file=operator_file, operator_usable=None, generated_file="",
                       generated_present=False, generated_usable=False, check="none", secrets_open=True,
@@ -345,7 +400,7 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
     generated_present, generated_usable = (False, False)
     if generated and not operator_file:
         generated_present, generated_usable = _generated_facts(Path(generated))
-    mounted = bool(data_dir) and not operator_file and _separate_mount(data_dir)
+    mounted = bool(data_dir) and not operator_file and require_mount and _separate_mount(data_dir)
     writable = bool(data_dir) and not operator_file and _can_keep(data_dir)
     decision = decide(demo=False, operator_file=operator_file, operator_usable=operator_usable,
                       generated_file=generated, generated_present=generated_present,
@@ -353,18 +408,22 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
                       secret_count=secret_count, data_dir=data_dir, require_mount=require_mount,
                       mounted=mounted, writable=writable)
     if decision.action != "create":
-        return decision
+        return _durable(decision)
     if not Path(data_dir).is_absolute():
         return Decision(state="unavailable", message=NOWHERE, location=generated)
     path = Path(generated)
     try:
-        _create_exclusive(path)
+        wrote = _create_exclusive(path)
     except (OSError, KeyUnavailable):
         present, usable = _generated_facts(path)
-        if present and not usable:
-            return Decision(state="locked", message=DIFFERENT_KEY, source="generated", location=str(path))
+        if present and usable and _sync_published(path):
+            return Decision(state="ready", message=str(path), source="generated", location=str(path),
+                            attention=MADE)
+        if present:
+            return Decision(state="locked", message=DAMAGED, source="generated", location=str(path))
         return Decision(state="unavailable", message=NOWHERE, location=str(path))
-    return Decision(state="ready", message=str(path), source="generated", location=str(path), attention=MADE)
+    return Decision(state="ready", message=str(path), source="generated", location=str(path),
+                    attention=MADE if wrote else "")
 
 
 if __name__ == "__main__":

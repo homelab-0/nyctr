@@ -46,28 +46,27 @@ Initialization requires an existing private directory, creates a 0600 file and
 syncs the file and directory. It refuses every existing path, including a damaged
 or partial file, and leaves a partial file where it is.
 
-When `NYCTR_SECRET_KEY_FILE` is empty, a key created for this installation would
-be kept at `<NYCTR_DATA_DIR>/keys/secrets.key`. Outside the image,
-`NYCTR_DATA_DIR` defaults to the directory of the SQLite database file, or it
-stays empty when the database is not a file. `NYCTR_DATA_DIR_MOUNTED` defaults
-to false outside the image. Creation is refused when saved secrets already
-exist, when the directory is not writable, and when `NYCTR_DATA_DIR_MOUNTED` is
-true and the directory is not its own mount (its device is the same as `/`).
-On this image, a read-only root and no volume at `/var/lib/nyctr` therefore
-gets no key. Two processes creating at the same time end up with one file, and
-both read that file. A damaged file is never overwritten. Restore a lost key
-from backup.
+When `NYCTR_SECRET_KEY_FILE` is empty, a created key is kept at
+`<NYCTR_DATA_DIR>/keys/secrets.key`. Outside the image, `NYCTR_DATA_DIR` is the
+SQLite file's directory, or empty when the database is not a file.
+`NYCTR_DATA_DIR_MOUNTED` defaults to false outside the image. Creation is refused
+when saved secrets already exist, when the directory is not writable, and when
+`NYCTR_DATA_DIR_MOUNTED` is true unless the directory is a durable mount: a
+different device from `/`, and not tmpfs or ramfs. If that mount table cannot be
+read, no key is created. Do not mount tmpfs, ramfs or a Kubernetes emptyDir at
+`/var/lib/nyctr`. Those disappear when the container or pod is recreated, and a
+tmpfs or ramfs is refused even when UID 10001 can write it. A read-only root with
+no volume there gets no key. Two processes end up with one file, and both read
+it. Only the process that wrote it asks for a backup. A damaged file is never
+overwritten.
 
-For later runtime use of a file you prepared, mount that same volume read-only
-and set `NYCTR_SECRET_KEY_FILE=/var/lib/nyctr/secrets.key`. Do not put the key
-in the image, the database, the container writable layer or `/tmp`. A standalone
-`docker run` needs the same explicit volume. Container removal preserves a named
-volume; removing the volume destroys its contents. A new named volume is filled
-from the image directory, so it keeps mode 0700 and UID/GID 10001. A tmpfs
-mounted on the same path is owned by root and uses mode 0700, so UID 10001
-cannot create a key on it. A bind directory must
-already belong to UID/GID 10001 with mode 0700; mounting it hides the image's
-owned directory.
+For later runtime use of a file you prepared, mount that volume read-only and set
+`NYCTR_SECRET_KEY_FILE=/var/lib/nyctr/secrets.key`. Do not put the key in the
+image, the database, the container writable layer or `/tmp`. A standalone
+`docker run` needs the same explicit volume. Removing a container keeps a named
+volume; removing the volume destroys it. A new named volume keeps the image
+directory's mode 0700 and UID/GID 10001. A bind directory must already belong to
+UID/GID 10001 with mode 0700.
 
 Key files contain one to three distinct generated Fernet keys, one per line,
 with an optional final newline. The first encrypts; all can decrypt. Reads are

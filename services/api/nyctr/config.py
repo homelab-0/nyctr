@@ -8,20 +8,26 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from . import peer
 
 
 def _sqlite_data_dir(database_url: str) -> str:
     """Return the absolute directory of a SQLite database file, or empty when there is no file."""
-    if not database_url.startswith("sqlite:"):
+    try:
+        url = make_url(database_url)
+    except (ArgumentError, ValueError):
         return ""
-    path = urlsplit(database_url).path
-    if path.startswith("/"):
-        path = path[1:]
-    if not path or path == ":memory:":
+    if not url.drivername.startswith("sqlite"):
         return ""
-    return str(Path(path).resolve().parent)
+    database = url.database or ""
+    if not database or database == ":memory:" or database.startswith("file:"):
+        return ""
+    if url.query.get("mode") == "memory":
+        return ""
+    return str(Path(database).resolve().parent)
 
 
 def _browser_origin(name: str, parsed) -> str:
