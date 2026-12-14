@@ -146,7 +146,6 @@ def main(argv: list[str] | None = None) -> int:
     print("Key file created.")
     return 0
 
-
 @dataclass(frozen=True)
 class Decision:
     state: str
@@ -155,7 +154,6 @@ class Decision:
     location: str = ""
     attention: str = ""
     action: str = ""
-
 
 def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, generated_file: str,
            generated_present: bool, generated_usable: bool, check: str, secrets_open: bool,
@@ -185,7 +183,6 @@ def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, gene
         return Decision(state="unavailable", message=NOWHERE, location=generated_file)
     return Decision(state="create", source="generated", location=generated_file, action="create")
 
-
 def _separate_mount(data_dir: str) -> bool:
     try:
         current = Path(data_dir)
@@ -201,7 +198,6 @@ def _separate_mount(data_dir: str) -> bool:
         return not stat.S_ISLNK(info.st_mode) and info.st_dev != os.lstat("/").st_dev
     except OSError:
         return False
-
 
 def _can_keep(data_dir: str) -> bool:
     data = Path(data_dir)
@@ -229,7 +225,6 @@ def _can_keep(data_dir: str) -> bool:
     except OSError:
         return False
 
-
 def _generated_facts(path: Path) -> tuple[bool, bool]:
     try:
         info = os.lstat(path)
@@ -242,7 +237,6 @@ def _generated_facts(path: Path) -> tuple[bool, bool]:
     except KeyUnavailable:
         return True, False
     return True, True
-
 
 def _mkdir_private(parent_fd: int, name: str) -> None:
     try:
@@ -264,7 +258,6 @@ def _mkdir_private(parent_fd: int, name: str) -> None:
         os.close(descriptor)
     os.fsync(parent_fd)
 
-
 def _sync_published(path: Path) -> bool:
     try:
         for target, flags in ((path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC),
@@ -277,7 +270,6 @@ def _sync_published(path: Path) -> bool:
     except OSError:
         return False
     return True
-
 
 def _finish_create(keys_fd: int, path: Path) -> bool:
     info = os.fstat(keys_fd)
@@ -308,7 +300,6 @@ def _finish_create(keys_fd: int, path: Path) -> bool:
             raise KeyUnavailable()
         time.sleep(0.2)
 
-
 def _lock_shared(data_dir: str):
     """Shared lock on an existing data directory, so a writer can finish before we judge the file."""
     try:
@@ -321,7 +312,6 @@ def _lock_shared(data_dir: str):
         os.close(descriptor)
         return None
     return descriptor
-
 
 def _create_exclusive(path: Path) -> bool:
     keys = path.parent
@@ -355,7 +345,6 @@ def _create_exclusive(path: Path) -> bool:
     finally:
         os.close(data_fd)
 
-
 def _durable(decision: Decision, *, secret_count: int) -> Decision:
     if decision.state != "ready" or decision.source != "generated" or not decision.location:
         return decision
@@ -363,7 +352,6 @@ def _durable(decision: Decision, *, secret_count: int) -> Decision:
         return decision
     message = DAMAGED if secret_count == 0 else UNSYNCED
     return Decision(state="locked", message=message, source="generated", location=decision.location)
-
 
 def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: bool, secret_count: int,
             check: str, secrets_open: bool) -> Decision:
@@ -418,7 +406,6 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
         return Decision(state="unavailable", message=NOWHERE, location=str(path))
     return _durable(Decision(state="ready", message=str(path), source="generated", location=str(path),
                              attention=MADE if wrote else ""), secret_count=secret_count)
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

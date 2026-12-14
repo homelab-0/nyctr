@@ -329,7 +329,6 @@ def test_missing_key_file_neither_blocks_startup_nor_changes_existing_model_refe
         assert response.status_code == 200 and response.json()["key"] == "reference"
         assert CANARY.decode() not in response.text and not path.exists()
 
-
 SERVER_LOCKED = storage.SERVER_UNREADABLE
 DIFFERENT = storage.DIFFERENT_KEY
 MISSING = storage.MISSING_KEY
@@ -340,13 +339,11 @@ NOWHERE = storage.NOWHERE
 MADE = storage.MADE
 GENERATED = "/var/lib/nyctr/keys/secrets.key"
 
-
 def boot(data="", **overrides):
     values = {"demo": False, "operator_file": "", "data_dir": "" if data == "" else str(data),
               "require_mount": False, "secret_count": 0, "check": "none", "secrets_open": True}
     values.update(overrides)
     return storage.startup(**values)
-
 
 def classified(**overrides):
     values = {"demo": False, "operator_file": "", "operator_usable": None, "generated_file": GENERATED,
@@ -355,7 +352,6 @@ def classified(**overrides):
               "writable": True}
     values.update(overrides)
     return storage.decide(**values)
-
 
 def test_decide_covers_each_startup_condition_without_touching_files(monkeypatch):
     calls = []
@@ -397,7 +393,6 @@ def test_decide_covers_each_startup_condition_without_touching_files(monkeypatch
         monkeypatch.undo()
     assert calls == []
 
-
 def test_demo_reads_and_creates_nothing(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("demo touched a file")
@@ -413,11 +408,9 @@ def test_demo_reads_and_creates_nothing(tmp_path, monkeypatch):
     assert decision.state == "demo" and decision.message == "Saved keys are off in the demo."
     assert not (tmp_path / "keys").exists()
 
-
 def test_startup_requires_the_check_and_whether_secrets_open():
     with pytest.raises(TypeError):
         storage.startup(demo=False, operator_file="", data_dir="/tmp", require_mount=False, secret_count=0)
-
 
 def test_operator_file_wins_and_is_never_written(tmp_path, monkeypatch):
     data = tmp_path / "data"
@@ -451,7 +444,6 @@ def test_operator_file_wins_and_is_never_written(tmp_path, monkeypatch):
     assert bad.state == "locked" and bad.message == SERVER_LOCKED
     assert operator.read_bytes() == b"not-a-key\n" and not (data / "keys").exists()
 
-
 def test_existing_generated_file_is_reread_and_never_replaced(tmp_path):
     data = tmp_path / "data"
     keys = data / "keys"
@@ -473,7 +465,6 @@ def test_existing_generated_file_is_reread_and_never_replaced(tmp_path):
     path.write_bytes(b"partial")
     damaged = boot(data)
     assert damaged.state == "locked" and damaged.message == DAMAGED and path.read_bytes() == b"partial"
-
 
 def _race(data, preamble="", second=None, timeout=10):
     code = (
@@ -511,7 +502,6 @@ def _race(data, preamble="", second=None, timeout=10):
     files = list((data / "keys").iterdir())
     assert files == [data / "keys" / "secrets.key"] and stat.S_IMODE(files[0].stat().st_mode) == 0o600
 
-
 def test_startup_creates_one_private_key_and_leaves_it_on_the_next_start(tmp_path, monkeypatch):
     data = tmp_path / "fresh"
     calls = []
@@ -540,7 +530,6 @@ def test_startup_creates_one_private_key_and_leaves_it_on_the_next_start(tmp_pat
     second = boot(data)
     assert second.state == "ready" and second.attention == "" and path.read_bytes() == raw
 
-
 def test_saved_secrets_or_a_bad_directory_never_create_a_file(tmp_path, monkeypatch):
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
@@ -562,7 +551,6 @@ def test_saved_secrets_or_a_bad_directory_never_create_a_file(tmp_path, monkeypa
         data.chmod(0o700)
         monkeypatch.undo()
 
-
 def test_require_mount_blocks_creation_until_the_directory_is_separate(tmp_path, monkeypatch):
     assert storage._separate_mount("/") is False
     assert storage._separate_mount("/proc") is True
@@ -573,7 +561,6 @@ def test_require_mount_blocks_creation_until_the_directory_is_separate(tmp_path,
     assert blocked.state == "unavailable" and blocked.message == NOWHERE and not (data / "keys").exists()
     monkeypatch.setattr(storage, "_separate_mount", lambda _path: True)
     assert boot(data, require_mount=True).state == "ready" and (data / "keys" / "secrets.key").is_file()
-
 
 def test_an_unsearchable_ancestor_does_not_stop_startup(tmp_path, monkeypatch):
     target = tmp_path / "hidden" / "nyctr"
@@ -587,7 +574,6 @@ def test_an_unsearchable_ancestor_does_not_stop_startup(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "exists", exists)
     for require in (False, True):
         assert boot(target, require_mount=require).state == "unavailable"
-
 
 def test_symlinked_directories_and_a_loose_keys_dir_are_not_used(tmp_path):
     real = tmp_path / "real"
@@ -603,7 +589,6 @@ def test_symlinked_directories_and_a_loose_keys_dir_are_not_used(tmp_path):
     loose.mkdir(parents=True)
     loose.chmod(0o755)
     assert boot(tmp_path / "loose").state == "unavailable" and list(loose.iterdir()) == []
-
 
 def test_a_data_dir_someone_else_can_write_is_refused(tmp_path, monkeypatch):
     data = tmp_path / "data"
@@ -630,7 +615,6 @@ def test_a_data_dir_someone_else_can_write_is_refused(tmp_path, monkeypatch):
     modes = [stat.S_IMODE(item.stat().st_mode) for item in (path, path.parent)]
     assert owned.state == "ready" and modes == [0o600, 0o700]
 
-
 def test_a_symlink_at_the_generated_path_is_not_followed_or_replaced(tmp_path):
     data = tmp_path / "data"
     keys = data / "keys"
@@ -642,7 +626,6 @@ def test_a_symlink_at_the_generated_path_is_not_followed_or_replaced(tmp_path):
     decision = boot(data)
     assert decision.state == "locked" and decision.message == DAMAGED
     assert link.is_symlink() and elsewhere.read_bytes() == b"keep-me"
-
 
 def test_interrupted_startup_write_is_never_repaired(tmp_path, monkeypatch):
     data = tmp_path / "data"
@@ -662,7 +645,6 @@ def test_interrupted_startup_write_is_never_repaired(tmp_path, monkeypatch):
     monkeypatch.setattr(Fernet, "generate_key", retried)
     again = boot(data)
     assert again.state == "locked" and again.message == DAMAGED and path.read_bytes() == b""
-
 
 def test_a_key_is_not_ready_until_its_file_is_synced(tmp_path, monkeypatch):
     data = tmp_path / "data"
@@ -684,14 +666,12 @@ def test_a_key_is_not_ready_until_its_file_is_synced(tmp_path, monkeypatch):
     restored = boot(data)
     assert restored.state == "ready" and restored.attention == "" and path.read_bytes()
 
-
 def test_an_existing_keys_directory_is_synced_with_its_parent(tmp_path, monkeypatch):
     data = tmp_path / "data"
     (data / "keys").mkdir(parents=True, mode=0o700)
     seen, real = set(), os.fsync
     monkeypatch.setattr(os, "fsync", lambda fd: seen.add(os.fstat(fd).st_ino) or real(fd))
     assert boot(data).state == "ready" and data.stat().st_ino in seen
-
 
 def test_a_reused_key_stays_locked_when_its_sync_fails(tmp_path, monkeypatch):
     data = tmp_path / "data"
@@ -711,10 +691,8 @@ def test_a_reused_key_stays_locked_when_its_sync_fails(tmp_path, monkeypatch):
     decision = boot(data)
     assert decision.state == "locked" and decision.message == DAMAGED and decision.attention == ""
 
-
 def test_two_startup_processes_create_one_file_and_both_read_it(tmp_path):
     _race(tmp_path / "data")
-
 
 def test_two_processes_with_distinct_locks_still_read_one_file(tmp_path):
     slow = (
@@ -724,14 +702,12 @@ def test_two_processes_with_distinct_locks_still_read_one_file(tmp_path):
     )
     _race(tmp_path / "data", timeout=15, preamble=slow)
 
-
 def test_a_reader_arriving_during_the_write_reads_the_finished_key(tmp_path):
     slow = (
         "import time\nfrom cryptography.fernet import Fernet\n_real = Fernet.generate_key\n"
         "def _slow():\n    time.sleep(1.2)\n    return _real()\nFernet.generate_key = _slow\n"
     )
     _race(tmp_path / "data", timeout=15, preamble=slow, second="import time\ntime.sleep(0.4)\n")
-
 
 def test_data_dir_follows_the_sqlite_file_and_ignores_the_old_key_name(tmp_path, monkeypatch):
     for name in ("NYCTR_DATA_DIR", "NYCTR_DATA_DIR_MOUNTED", "NYCTR_SECRET_KEY_FILE"):
