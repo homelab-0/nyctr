@@ -179,8 +179,9 @@ def test_untrusted_text_reaches_the_model_only_as_bounded_json_strings(tmp_path,
     registrar = next(text for text in carried if text.startswith(QUOTE))
     assert len(registrar) == 240 and "Z" * 300 not in registrar
     assert all(len(text) <= 240 for text in carried)
-    assert request.headers["langfuse_trace_name"] == "nyctr.analysis"
-    assert "langfuse_session_id" not in request.headers
+    meta = json.loads(request.content)["metadata"]
+    assert meta["trace_name"] == "nyctr.analysis" and "session_id" not in meta
+    assert all("_" not in name for name in request.headers)
     assert shown["model_state"] == "ok" and shown["facts"] == user
 
 
@@ -254,7 +255,7 @@ def test_each_answer_shape_is_stored_as_its_own_state(tmp_path, monkeypatch, sta
             if state == "ok":
                 assert shown["rule_score"] == 40 and shown["model_name"] == "reasoner"
                 assert shown["prompt_version"] == "1" and shown["trace_id"] == stand["requests"][-1].headers[
-                    "langfuse_trace_id"]
+                    "traceparent"].split("-")[1]
         stand["reply"] = lambda request: httpx.Response(503, text="RAW-MARKER-503")
         shown, part = run(app, monkeypatch)
         assert shown["model_state"] == "failed" and part.present is False and part.risk is None

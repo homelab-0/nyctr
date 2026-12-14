@@ -332,8 +332,9 @@ assistant:
   # Optional, when the endpoint needs a key.
   existingSecret: nyctr-model
   apiKeyKey: api-key      # the key inside that Secret; this is the default
-  # Optional. off (the default) sends no trace header to baseUrl; standard,
-  # proxy and proxy_body are described in docs/model.md.
+  # Optional. off (the default) sends no trace header to baseUrl. standard sends
+  # only the traceparent header. proxy and proxy_body send that header and put
+  # the other trace fields in the request body's metadata. See docs/model.md.
   trace: proxy
   # Optional. An administrator can also connect the model in the Console, on
   # these servers (besides baseUrl's own) and with these keys, named there by

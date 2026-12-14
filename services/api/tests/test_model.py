@@ -32,11 +32,9 @@ GOOD = {"endpoint": "https://llm.example/v1", "model": "local/reasoner", "secret
         "trace": "proxy", "timeout_seconds": 30}
 ROUTES = (("GET", "/api/model"), ("PUT", "/api/model"), ("POST", "/api/model/test"))
 ASK = {"question": "What is open?"}
-# The headers any request carries, and the ones a trace adds.
+# The headers any request carries. A trace adds `traceparent` only: no header name contains an underscore.
 PLAIN = {"host", "accept", "accept-encoding", "connection", "user-agent", "content-length", "content-type",
          "authorization"}
-PROXY = {"traceparent", "langfuse_trace_id", "langfuse_trace_name", "langfuse_session_id",
-         "langfuse_trace_metadata", "langfuse_trace_release"}
 
 
 def answer(text="ready"):
@@ -492,13 +490,14 @@ def test_an_administrator_saves_the_model_and_the_change_is_audited_without_the_
             "editable": True,
             "styles": ["off", "standard", "proxy", "proxy_body"], "seconds": [5, 120],
             "hosts": ["https://first.example", "https://llm.example", "https://proxy.internal.example"]}
-        # No trace style is named: a connection saved in the console is traced for a proxy unless it says otherwise.
+        # No trace style is named: a connection saved in the console sends a trace number only.
         unnamed = {key: value for key, value in GOOD.items() if key != "trace"}
+        saved_default = {**GOOD, "trace": "standard"}
         saved = client.put("/api/model", headers=headers, json={**unnamed, "endpoint": "https://llm.example/v1/"})
-        assert saved.status_code == 200 and saved.json()["trace"] == "proxy"
+        assert saved.status_code == 200 and saved.json()["trace"] == "standard"
         now = client.get("/api/model").json()
         assert now == saved.json() and (now["source"], now["key"]) == ("console", "reference")
-        assert {key: now[key] for key in GOOD} == GOOD
+        assert {key: now[key] for key in GOOD} == saved_default
         assert client.get("/api/assistant").json() == {"provider": "model", "model": "local/reasoner"}
         client.put("/api/model", headers=headers, json={**GOOD, "trace": "off", "timeout_seconds": 120})
         with app.state.session_factory() as db:
@@ -508,8 +507,8 @@ def test_an_administrator_saves_the_model_and_the_change_is_audited_without_the_
         assert first.actor_id == second.actor_id and first.actor_id
         assert first.details == {"old": {"endpoint": "https://first.example/v1", "model": "first", "secret_ref": "",
                                          "trace": "off", "timeout_seconds": 60, "source": "deployment"},
-                                 "new": GOOD}
-        assert second.details == {"old": {**GOOD, "source": "console"},
+                                 "new": saved_default}
+        assert second.details == {"old": {**saved_default, "source": "console"},
                                   "new": {**GOOD, "trace": "off", "timeout_seconds": 120}}
         assert "first-fabricated" not in client.get("/api/audit").text + saved.text
     assert endpoint.requests == []  # saving sends nothing
@@ -520,7 +519,8 @@ def test_with_no_model_anywhere_the_assistant_is_off_as_before(tmp_path, endpoin
     with TestClient(console(tmp_path)) as client:
         headers = live_signin(client)
         body = client.get("/api/model").json()
-        assert (body["connected"], body["source"], body["key"], body["endpoint"]) == (False, "none", "none", "")
+        assert (body["connected"], body["source"], body["key"], body["endpoint"], body["trace"]) == (
+            False, "none", "none", "", "standard")
         assert client.get("/api/assistant").json() == {"provider": "off", "model": ""}
         assert client.post("/api/model/test", headers=headers).status_code == 409
         asked = client.post("/api/assistant/ask", headers=headers, json=ASK)
@@ -555,14 +555,22 @@ def test_an_install_with_only_the_servers_settings_sends_what_it_always_sent(tmp
 
 def test_the_operator_can_turn_tracing_on_for_the_servers_own_settings(tmp_path, endpoint):
     """NYCTR_AI_TRACE is the only way a trace is sent before an administrator saves; it takes the four styles."""
-    for style, expected in (("standard", {"traceparent"}), ("proxy", PROXY - {"langfuse_session_id"})):
+    for style in ("standard", "proxy", "proxy_body"):
         (tmp_path / style).mkdir()
         app = live_app(tmp_path / style, ai_base_url="https://llm.example/v1", ai_model="m", ai_trace=style)
         with TestClient(app) as client:
             headers = live_signin(client)
             assert client.get("/api/model").json()["trace"] == style
             assert client.post("/api/model/test", headers=headers).json()["outcome"] == "reachable"
-        assert set(endpoint.requests[-1].headers) - PLAIN == expected
+        request = endpoint.requests[-1]
+        assert set(request.headers) - PLAIN == {"traceparent"}
+        assert all("_" not in name for name in request.headers)
+        meta = json.loads(request.content).get("metadata")
+        if style == "standard":
+            assert meta is None
+        else:
+            assert meta["trace_name"] == "nyctr.test" and "session_id" not in meta
+            assert meta["trace_id"] == request.headers["traceparent"].split("-")[1]
     with pytest.raises(ValueError):
         Settings(mode="live", ai_base_url="https://llm.example/v1", ai_model="m", ai_trace="everything")
 
@@ -602,8 +610,9 @@ def test_the_test_says_how_it_went_and_repeats_nothing_the_endpoint_said(tmp_pat
             (request,) = endpoint.requests
             assert request.headers["authorization"] == f"Bearer {SECRET}"
             assert json.loads(request.content)["max_tokens"] == 8
-            assert request.headers["langfuse_trace_name"] == "nyctr.test"
-            assert "langfuse_session_id" not in request.headers
+            meta = json.loads(request.content)["metadata"]
+            assert meta["trace_name"] == "nyctr.test" and "session_id" not in meta
+            assert all("_" not in name for name in request.headers)
             seen = tested.text + client.get("/api/model").text + client.get("/api/audit").text + caplog.text
             assert SECRET not in seen and "SENTINEL-TEXT" not in seen and "long story" not in seen, outcome
 
@@ -685,27 +694,44 @@ def traced(tmp_path, endpoint):
         yield calls
 
 
-def test_each_trace_style_sends_exactly_its_own_fields(traced):
-    """`off` sends none, `standard` the W3C header, `proxy` the proxy's headers, `proxy_body` the body too."""
+def _metadata(request):
+    """The trace object in the body, or None when this call sent none."""
+    return json.loads(request.content).get("metadata")
+
+
+def test_no_outgoing_header_name_contains_an_underscore(traced):
+    """Every style: a gateway that rejects a header name with an underscore still receives the call."""
+    for style in model.STYLES:
+        requests, _version = traced(style)
+        for request in requests:
+            underscored = [name for name in request.headers if "_" in name]
+            assert underscored == [], (style, underscored)
+
+
+def test_proxy_styles_put_trace_fields_in_the_body_and_off_sends_none(traced):
+    """`off` sends no header and no metadata. `proxy` and `proxy_body` put the same fields in metadata.
+
+    The session is still a keyed digest of the subject. It is absent when the call is about nothing.
+    `standard` sends `traceparent` only.
+    """
     names = ["nyctr.question", "nyctr.question", "nyctr.explanation", "nyctr.test"]
     for style in model.STYLES:
         requests, version = traced(style)
         ids = set()
         # Both calls about the finding carry one session, so a tracing proxy can group them. It is
         # made with this installation's key, so it is whatever the first of them carries.
-        about_finding = requests[1].headers.get("langfuse_session_id")
-        if style in ("proxy", "proxy_body"):
+        about_finding = (_metadata(requests[1]) or {}).get("session_id")
+        if style in model.BODY_STYLES:
             assert re.fullmatch("finding:[0-9a-f]{16}", about_finding) and about_finding != UNKEYED
         else:
             assert about_finding is None
         for request, name, session in zip(requests, names, [None, about_finding, about_finding, None], strict=True):
             headers, body = request.headers, json.loads(request.content)
             assert "user" not in body  # the request's `user` field is never sent
-            expected = {"off": set(), "standard": {"traceparent"}}.get(
-                style, PROXY - ({"langfuse_session_id"} if name in ("nyctr.question", "nyctr.test") and
-                                request is not requests[1] else set()))
-            assert set(headers) - PLAIN == expected, (style, name)
-            assert ("metadata" in body) == (style == "proxy_body")
+            assert all("_" not in header for header in headers)
+            assert set(headers) - PLAIN == (set() if style == "off" else {"traceparent"}), (style, name)
+            meta = body.get("metadata")
+            assert (meta is not None) == (style in model.BODY_STYLES)
             if style == "off":
                 continue
             w3c, trace_id, span, flags = headers["traceparent"].split("-")
@@ -713,17 +739,63 @@ def test_each_trace_style_sends_exactly_its_own_fields(traced):
             assert len(trace_id) == 32 and set(trace_id) <= set("0123456789abcdef") and int(trace_id, 16)
             ids.add(trace_id)
             if style == "standard":
+                assert meta is None
                 continue
             about = {"nyctr_version": version, "prompt_version": "1", "purpose": name,
                      "subject_kind": "finding" if session else "none", "mode": "live"}
             assert (session is None) == (request is requests[0] or request is requests[3])
-            assert headers["langfuse_trace_id"] == trace_id and headers["langfuse_trace_name"] == name
-            assert headers.get("langfuse_session_id") == session and headers["langfuse_trace_release"] == version
-            assert json.loads(headers["langfuse_trace_metadata"]) == about
-            if style == "proxy_body":
-                assert body["metadata"] == {"trace_id": trace_id, "trace_name": name, "trace_metadata": about,
-                                            "trace_release": version, **({"session_id": session} if session else {})}
+            assert meta == {"trace_id": trace_id, "trace_name": name, "trace_metadata": about,
+                            "trace_release": version, **({"session_id": session} if session else {})}
+            assert set(meta) <= set(model.TRACE_FIELDS)
         assert len(ids) == (0 if style == "off" else 4)  # a new trace id for every call
+
+
+def test_a_stored_legacy_trace_style_still_loads_and_calls(tmp_path, endpoint):
+    """A connection saved as `proxy` or `proxy_body` before this change loads, is left as stored, and is called."""
+    for style in ("proxy", "proxy_body"):
+        folder = tmp_path / style
+        folder.mkdir()
+        app = console(folder)
+        with TestClient(app) as client:
+            headers = live_signin(client)
+            with app.state.session_factory() as db:
+                db.add(Setting(key=model.KEY, value={**GOOD, "trace": style}, updated_by="earlier"))
+                db.commit()
+            shown = client.get("/api/model").json()
+            assert (shown["trace"], shown["connected"], shown["problem"]) == (style, True, None)
+            assert client.post("/api/model/test", headers=headers).json()["outcome"] == "reachable"
+            with app.state.session_factory() as db:
+                assert db.get(Setting, model.KEY).value["trace"] == style
+        request = endpoint.requests[-1]
+        assert all("_" not in name for name in request.headers)
+        assert set(request.headers) - PLAIN == {"traceparent"}
+        meta = json.loads(request.content)["metadata"]
+        assert meta["trace_name"] == "nyctr.test" and "session_id" not in meta
+        assert request.headers["authorization"] == f"Bearer {SECRET}"
+        assert SECRET not in request.content.decode()
+
+
+def test_a_stored_connection_with_no_trace_field_sends_no_metadata(tmp_path, endpoint):
+    """A row saved before tracing had a field loads as a trace number only, and is not rewritten.
+
+    A call sends no metadata.
+    """
+    app = console(tmp_path)
+    stored = {key: value for key, value in GOOD.items() if key != "trace"}
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        with app.state.session_factory() as db:
+            db.add(Setting(key=model.KEY, value=stored, updated_by="earlier"))
+            db.commit()
+        shown = client.get("/api/model").json()
+        assert (shown["trace"], shown["connected"], shown["problem"]) == ("standard", True, None)
+        assert client.post("/api/model/test", headers=headers).json()["outcome"] == "reachable"
+        with app.state.session_factory() as db:
+            assert "trace" not in db.get(Setting, model.KEY).value
+    request = endpoint.requests[-1]
+    assert all("_" not in name for name in request.headers)
+    assert set(request.headers) - PLAIN == {"traceparent"}
+    assert "metadata" not in json.loads(request.content)
 
 
 def test_the_trace_session_is_keyed_by_this_installation_alone(tmp_path, endpoint, caplog):
@@ -751,7 +823,8 @@ def test_the_trace_session_is_keyed_by_this_installation_alone(tmp_path, endpoin
             for _ in range(2):
                 asked = client.post("/api/assistant/ask", headers=headers, json={**ASK, "finding_id": DEVICE_FINDING})
                 assert asked.status_code == 200
-            first, second = (request.headers["langfuse_session_id"] for request in endpoint.requests[-2:])
+            first, second = (json.loads(request.content)["metadata"]["session_id"]
+                             for request in endpoint.requests[-2:])
             assert first == second  # stable within one installation
             with app.state.session_factory() as db:
                 key = db.get(Setting, model.TRACE_KEY).value["key"]
@@ -844,9 +917,11 @@ def test_a_database_error_while_reading_the_trace_key_costs_the_session_not_the_
         with factory() as caller:
             caller.add(Setting(key="callers_unsaved_work", value={"n": 1}))
             assert _ask_about_the_finding(caller, settings) == "ready"
-            sent = endpoint.requests[-1].headers
-            assert sent["langfuse_trace_name"] == "nyctr.explanation" and "langfuse_session_id" not in sent
-            assert UNKEYED not in str(sent) and b"" not in digests and made == []
+            sent = endpoint.requests[-1]
+            meta = json.loads(sent.content)["metadata"]
+            assert meta["trace_name"] == "nyctr.explanation" and "session_id" not in meta
+            assert UNKEYED not in sent.content.decode() and UNKEYED not in str(sent.headers)
+            assert b"" not in digests and made == []
             assert caller.get(Setting, "callers_unsaved_work") is not None
             caller.rollback()
         with factory() as after:
@@ -879,8 +954,9 @@ def test_an_empty_trace_key_is_not_rewritten_and_sends_no_session(tmp_path, endp
         with factory() as caller:
             caller.add(Setting(key="callers_unsaved_work", value={"n": 1}))
             assert _ask_about_the_finding(caller, settings) == "ready"
-            sent = endpoint.requests[-1].headers
-            assert "langfuse_session_id" not in sent and UNKEYED not in str(sent)
+            sent = endpoint.requests[-1]
+            meta = json.loads(sent.content)["metadata"]
+            assert "session_id" not in meta and UNKEYED not in sent.content.decode()
             assert b"" not in digests and made == []
             caller.rollback()
         with factory() as after:
@@ -988,9 +1064,14 @@ def test_a_database_error_at_start_up_does_not_stop_the_app(tmp_path, monkeypatc
     assert "SECRET-DB-MESSAGE" not in caplog.text
 
 
-def test_the_proxys_header_names_sit_in_one_table_and_purposes_are_a_fixed_set():
-    """Free text cannot become a trace name, a subject kind or a version."""
-    assert set(model.PROXY_HEADERS.values()) == PROXY - {"traceparent"}
+def test_trace_field_names_sit_in_one_table_and_purposes_are_a_fixed_set():
+    """Free text cannot become a trace name, a subject kind or a version. No trace header contains an underscore."""
+    assert model.TRACE_FIELDS == ("trace_id", "trace_name", "session_id", "trace_metadata", "trace_release")
+    headers, fields = model.trace("nyctr.question", ("finding", "x"), "proxy", "live", "1", b"k" * 32)
+    assert set(headers) == {"traceparent"} and set(fields) <= set(model.TRACE_FIELDS)
+    assert all("_" not in name for name in headers)
+    same_headers, same_fields = model.trace("nyctr.question", ("finding", "x"), "proxy_body", "live", "1", b"k" * 32)
+    assert set(same_headers) == set(headers) and set(same_fields) == set(fields)
     assert model.PURPOSES == {"nyctr.question", "nyctr.explanation", "nyctr.test", "nyctr.analysis"}
     for purpose, subject, style, version in (("Sam's question", None, "proxy", "1"),
                                              ("nyctr.question", ("device", "x"), "proxy", "1"),
@@ -1020,9 +1101,10 @@ def test_nothing_about_a_person_or_a_device_travels_in_a_trace(traced):
                                          b"fabricated-key-of-32-bytes-12345")
             carried = " ".join(headers.values()) + json.dumps(about)
             assert not any(word in carried for word in PEOPLE), (ident, style)
-            if "langfuse_session_id" in headers:
-                assert headers["langfuse_session_id"][:-16] == f"{kind}:"
-                assert headers["langfuse_session_id"][-16:] != sha256(ident.encode()).hexdigest()[:16]
+            assert all("_" not in name for name in headers)
+            if about and "session_id" in about:
+                assert about["session_id"][:-16] == f"{kind}:"
+                assert about["session_id"][-16:] != sha256(ident.encode()).hexdigest()[:16]
     # And end to end: people and devices in the database, in the question and in the finding's id.
     for style in ("proxy", "proxy_body"):
         requests, _version = traced(style)
@@ -1072,9 +1154,9 @@ def test_only_the_model_module_builds_a_request_to_the_model():
     assert callers == {"assistant.py", "main.py", "block_analysis.py"}  # the assistant, the console's test, a verdict
     # No other module can be handed the model's address, or call it under another name, without importing it.
     assert importers == {"assistant.py", "main.py", "block_analysis.py"}
-    # The proxy's own header names are five entries of one table. No other code, in the API or the
-    # console, names the proxy or what records its traces, so nothing can branch on which one is there.
+    # Trace field names are one table in model.py. Nothing branches on a tracing product's
+    # name, no header is built from those names, and neither the code nor the web app names one.
     web = root.parents[2] / "apps" / "web" / "src"
     code = [*root.rglob("*.py"), *(path for path in web.rglob("*.ts*") if ".test." not in path.name)]
     named = {path.name: len(re.findall("langfuse|litellm", path.read_text(), re.I)) for path in code}
-    assert {name: count for name, count in named.items() if count} == {"model.py": len(model.PROXY_HEADERS)}
+    assert {name: count for name, count in named.items() if count} == {}

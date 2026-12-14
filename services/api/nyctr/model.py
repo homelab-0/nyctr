@@ -23,9 +23,11 @@ Two limits keep a signed-in administrator from sending a key somewhere else:
 A saved value this version cannot read never falls back to the server's own
 endpoint and key: the model is off, and says so, until it is saved again.
 
-Every call to the model goes through `call`. It adds the trace fields as
-request headers, because an endpoint ignores a header it does not know. Nothing
-about a person or a device goes in them: the purpose is one of a fixed set, and
+Every call to the model goes through `call`. When tracing is on it sends
+`traceparent`. For a proxy style it also puts the trace fields in the body's
+`metadata`. A connection saved in the console that names no style sends a
+trace number only. No header name contains an underscore. Nothing about a
+person or a device goes in them: the purpose is one of a fixed set, and
 what the call is about is named by a keyed digest of its id, never by the id.
 The key is this installation's own, made at start-up and kept in the settings
 table. A call only reads it. Without a key a digest could be matched against
@@ -64,13 +66,14 @@ from .models import Setting, utcnow
 KEY = "model_connection"
 SECRET_REF = re.compile(r"NYCTR_MODEL_SECRET_[A-Z0-9_]{1,100}")
 STYLES = ("off", "standard", "proxy", "proxy_body")
+# `proxy` and `proxy_body` send the same request. Both names stay so a saved setting still loads.
+BODY_STYLES = frozenset({"proxy", "proxy_body"})
 PURPOSES = frozenset({"nyctr.question", "nyctr.explanation", "nyctr.test", "nyctr.analysis"})
 SUBJECTS = frozenset({"finding", "request"})
 SECONDS = (5, 120, 60)  # the shortest and longest time limit, and the one in force until another is saved
-# The tracing proxy's header for each neutral field. Data only: no code branches on which proxy is there.
-PROXY_HEADERS = {"trace_id": "langfuse_trace_id", "trace_name": "langfuse_trace_name",
-                 "session_id": "langfuse_session_id", "trace_metadata": "langfuse_trace_metadata",
-                 "trace_release": "langfuse_trace_release"}
+# Fields written into the request body's metadata for a proxy style. Data only: no code branches
+# on a name here, and none of these names is sent as a header.
+TRACE_FIELDS = ("trace_id", "trace_name", "session_id", "trace_metadata", "trace_release")
 TRACE_KEY = "model_trace_key"
 SERVER_SETTING = ("The model's address set on the server (NYCTR_AI_BASE_URL) cannot be used: it names no server, "
                   "or its port is not a number from 1 to 65535. Whoever runs the Nyctr server corrects it there. "
@@ -105,7 +108,7 @@ class Connection(BaseModel):
     endpoint: str
     model: str
     secret_ref: str = ""
-    trace: str = "proxy"
+    trace: str = "standard"
     timeout_seconds: StrictInt = SECONDS[2]
 
 
@@ -113,13 +116,14 @@ class Connection(BaseModel):
 class InForce:
     """The connection that applies now. `source` is console, deployment or none.
 
-    `trace` here is what a saved connection gets when it names none. The
-    server's own settings bring theirs, which is off unless the operator set it.
+    `trace` here is what a saved connection gets when it names none: a trace
+    number only. The server's own settings bring theirs, which is off unless
+    the operator set it.
     """
     endpoint: str = ""
     model: str = ""
     secret_ref: str = ""
-    trace: str = "proxy"
+    trace: str = "standard"
     timeout_seconds: float = SECONDS[2]
     source: str = "none"
 
@@ -353,7 +357,13 @@ def ensure_trace_key(db: Session) -> None:
 
 def trace(purpose: str, subject: tuple[str, str] | None, style: str, mode: str, prompt_version: str,
           key: bytes = b"") -> tuple[dict[str, str], dict | None]:
-    """Build the trace headers for one call and, for `proxy_body`, the same fields for the body.
+    """Build the trace header for one call and, for a proxy style, the fields for the body.
+
+    `off` sends nothing. `standard` sends `traceparent` only. `proxy` and
+    `proxy_body` also put the trace fields in the body's metadata, under the
+    names in `TRACE_FIELDS`. Both stored names send the same fields, so a
+    setting saved under either name still works. The only header is
+    `traceparent`: a header name with an underscore is not sent.
 
     Every value is a fixed word, a version, a new random id or a keyed digest.
     A subject's id is never sent: ids of findings are built from device ids,
@@ -369,18 +379,18 @@ def trace(purpose: str, subject: tuple[str, str] | None, style: str, mode: str, 
         return {}, None
     trace_id = secrets.token_hex(16)
     headers = {"traceparent": f"00-{trace_id}-{secrets.token_hex(8)}-01"}
-    if style == "standard":
+    if style not in BODY_STYLES:
         return headers, None
     about = {"nyctr_version": __version__, "prompt_version": prompt_version, "purpose": purpose,
              "subject_kind": kind, "mode": mode}
-    fields = {"trace_id": trace_id, "trace_name": purpose, "trace_metadata": about, "trace_release": __version__}
+    values = {"trace_id": trace_id, "trace_name": purpose, "session_id": None, "trace_metadata": about,
+              "trace_release": __version__}
     if subject:
         if len(key) != 32:
             raise ValueError("A trace session needs this installation's key")
-        fields["session_id"] = f"{kind}:{hmac.new(key, f'{kind}:{ident}'.encode(), sha256).hexdigest()[:16]}"
-    for name, value in fields.items():
-        headers[PROXY_HEADERS[name]] = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
-    return headers, fields if style == "proxy_body" else None
+        values["session_id"] = f"{kind}:{hmac.new(key, f'{kind}:{ident}'.encode(), sha256).hexdigest()[:16]}"
+    fields = {name: values[name] for name in TRACE_FIELDS if values[name] is not None}
+    return headers, fields
 
 
 async def call(purpose: str, subject: tuple[str, str] | None, connection: InForce, settings: Settings, *,
@@ -408,7 +418,7 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
     # Only a style that sends a session reads the key. A missing or unreadable key drops the
     # subject before the digest is built, so the call goes out and no unkeyed digest is sent.
     session_key, traced = b"", subject
-    if subject is not None and connection.trace in ("proxy", "proxy_body") and db is not None:
+    if subject is not None and connection.trace in BODY_STYLES and db is not None:
         session_key = read_trace_key(db)
         if len(session_key) != 32:
             traced = None

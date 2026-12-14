@@ -7,7 +7,7 @@ export const modelFixture = (extra: Partial<ModelConnection> = {}): ModelConnect
   model: '',
   secret_ref: '',
   key: 'none',
-  trace: 'proxy',
+  trace: 'standard',
   timeout_seconds: 60,
   source: 'none',
   problem: null,

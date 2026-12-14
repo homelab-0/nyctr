@@ -103,7 +103,7 @@ partial coverage cannot be mistaken for clean posture.
 - Unknown/insufficient-evidence state distinct from low risk.
 - BYO model provider with LiteLLM-compatible routing and future Spektr support.
   **(first version: one OpenAI-compatible endpoint, connected in the console or
-  set on the server, with trace headers for a proxy in front)**
+  set on the server, with trace fields in the request for a proxy in front)**
 - Scoped, redacted model context; prompt-injection and output validation tests.
   **(first version)**
 - Authenticated external MCP tools for scoped posture questions and evidence reads.
