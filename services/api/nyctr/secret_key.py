@@ -183,6 +183,25 @@ def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, gene
         return Decision(state="unavailable", message=NOWHERE, location=generated_file)
     return Decision(state="create", source="generated", location=generated_file, action="create")
 
+def _mount_fstype(info: os.stat_result) -> str | None:
+    """Filesystem type for this device. The last matching mountinfo row wins."""
+    wanted = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+    try:
+        lines = Path("/proc/self/mountinfo").read_bytes().decode("utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    found = None
+    for line in lines:
+        if not line:
+            continue
+        left, separator, right = line.partition(" - ")
+        fields, tail = left.split(), right.split()
+        if not separator or len(fields) < 3 or not tail:
+            return None
+        if fields[2] == wanted:
+            found = tail[0]
+    return found
+
 def _separate_mount(data_dir: str) -> bool:
     try:
         current = Path(data_dir)
@@ -195,9 +214,12 @@ def _separate_mount(data_dir: str) -> bool:
                 current = current.parent
                 continue
             break
-        return not stat.S_ISLNK(info.st_mode) and info.st_dev != os.lstat("/").st_dev
+        if stat.S_ISLNK(info.st_mode) or info.st_dev == os.lstat("/").st_dev:
+            return False
     except OSError:
         return False
+    fstype = _mount_fstype(info)
+    return bool(fstype) and fstype not in {"tmpfs", "ramfs"}
 
 def _can_keep(data_dir: str) -> bool:
     data = Path(data_dir)

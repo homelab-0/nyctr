@@ -51,11 +51,14 @@ When `NYCTR_SECRET_KEY_FILE` is empty, a created key is kept at
 SQLite file's directory, or empty when the database is not a file.
 `NYCTR_DATA_DIR_MOUNTED` defaults to false outside the image. Creation is refused
 when saved secrets already exist, when the directory is not writable, and when
-`NYCTR_DATA_DIR_MOUNTED` is true unless the directory is on a different device
-from `/`. A read-only root with no volume there gets no key. Two processes end
-up with one file. A second process waits until that file is finished, and both
-read it. Only the process that wrote it asks for a backup. A damaged file is
-never overwritten.
+`NYCTR_DATA_DIR_MOUNTED` is true unless the directory is a durable mount: a
+different device from `/`, and not tmpfs or ramfs. If that mount table cannot be
+read, no key is created. Do not mount tmpfs, ramfs or a Kubernetes emptyDir at
+`/var/lib/nyctr`. Those disappear when the container or pod is recreated, and a
+tmpfs or ramfs is refused even when UID 10001 can write it. A read-only root with
+no volume there gets no key. Two processes end up with one file. A second process
+waits until that file is finished, and both read it. Only the process that wrote
+it asks for a backup. A damaged file is never overwritten.
 
 For later runtime use of a file you prepared, mount that volume read-only and set
 `NYCTR_SECRET_KEY_FILE=/var/lib/nyctr/secrets.key`. Do not put the key in the
