@@ -62,9 +62,7 @@ describe('the Model card in Setup', () => {
     ]);
     expect(tracing.value).toBe('standard');
     expect(
-      screen.getByText(
-        /Choose a tracing proxy only when a tracing proxy such as LiteLLM sits in front of the model/,
-      ),
+      screen.getByText(/Choose a tracing proxy only when one sits in front of the model/),
     ).toBeDefined();
     expect(screen.getByText(/Otherwise choose A trace number only/)).toBeDefined();
     await user.selectOptions(tracing, 'standard');

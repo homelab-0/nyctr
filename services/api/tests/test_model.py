@@ -1155,9 +1155,8 @@ def test_only_the_model_module_builds_a_request_to_the_model():
     # No other module can be handed the model's address, or call it under another name, without importing it.
     assert importers == {"assistant.py", "main.py", "block_analysis.py"}
     # Trace field names are one table in model.py. Nothing branches on a tracing product's
-    # name, and no header is built from those names. The model card names LiteLLM once, as
-    # words for the administrator.
+    # name, no header is built from those names, and neither the code nor the web app names one.
     web = root.parents[2] / "apps" / "web" / "src"
     code = [*root.rglob("*.py"), *(path for path in web.rglob("*.ts*") if ".test." not in path.name)]
     named = {path.name: len(re.findall("langfuse|litellm", path.read_text(), re.I)) for path in code}
-    assert {name: count for name, count in named.items() if count} == {"ModelPanel.tsx": 1}
+    assert {name: count for name, count in named.items() if count} == {}

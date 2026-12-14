@@ -193,7 +193,7 @@ export function ModelPanel() {
           <Field
             label="Tracing"
             hint={
-              'A trace lets a tracing proxy in front of the model group calls and review them. It says what a call is for and which Nyctr version sent it, never a person, a device or the key. Choose a tracing proxy only when a tracing proxy such as LiteLLM sits in front of the model, because some endpoints refuse a request field they do not know. Otherwise choose A trace number only.' +
+              'A trace lets a tracing proxy in front of the model group calls and review them. It says what a call is for and which Nyctr version sent it, never a person, a device or the key. Choose a tracing proxy only when one sits in front of the model, because some endpoints refuse a request field they do not know. Otherwise choose A trace number only.' +
               (now.source === 'deployment'
                 ? ' The choice shown was set on the server (NYCTR_AI_TRACE). Saving keeps it unless you pick another.'
                 : '')
