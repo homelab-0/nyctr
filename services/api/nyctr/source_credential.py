@@ -206,12 +206,17 @@ def _strings(value):
             yield from _strings(item)
 
 
-def refuse_copied(plan: Plan, name: str, config: dict) -> None:
-    """Refuse a key that was also typed into the name or a setting. The refusal does not repeat it."""
+def refuse_copied(plan: Plan, name: str, config: dict, submitted: dict) -> None:
+    """Refuse a key that was also typed into the name or a setting. The refusal does not repeat it.
+
+    `config` is what would be stored and `submitted` is what was typed. A source may rewrite an
+    address, so the key is refused when either one contains it.
+    """
     key = plan.api_key
     if key is None:
         return
-    if key == name or key == plan.secret_ref or any(key == item for item in _strings(config)):
+    copied = any(key in item for item in _strings(config)) or any(key in item for item in _strings(submitted))
+    if key == name or key == plan.secret_ref or copied:
         raise HTTPException(422, COPIED)
 
 

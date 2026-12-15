@@ -427,6 +427,46 @@ def test_a_copied_key_and_a_server_choice_over_a_saved_key_are_refused(tmp_path,
         assert client.get("/api/integrations").json()[0]["secret_ref"] == ""
 
 
+def test_a_key_typed_into_an_address_is_refused(tmp_path, request, monkeypatch):
+    """A key pasted into the address is refused, including after that address is rewritten."""
+    monkeypatch.setenv("NYCTR_CONNECTOR_HOSTS", "pihole.example")
+    app, _data = _app(tmp_path, request, "sqlite")
+    address = "https://pihole.example"
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        # The stored address is the typed one plus /api, so an equal check on the stored value misses it.
+        same = client.post("/api/integrations", headers=headers, json={
+            "provider": "pihole", "name": "DNS", "config": {"base_url": address}, "secret_ref": "",
+            "credential": "stored", "key_action": "replace", "api_key": address})
+        # The typed address does not contain this key. Only the stored address, with /api added, does.
+        inside = client.post("/api/integrations", headers=headers, json={
+            "provider": "pihole", "name": "DNS", "config": {"base_url": address}, "secret_ref": "",
+            "credential": "stored", "key_action": "replace", "api_key": "pihole.example/api"})
+        # The trailing slash is dropped when the address is stored, so only the typed value contains the key.
+        typed = client.post("/api/integrations", headers=headers, json={
+            "provider": "pihole", "name": "DNS", "config": {"base_url": f"{address}/api/"}, "secret_ref": "",
+            "credential": "stored", "key_action": "replace", "api_key": f"{address}/api/"})
+        listed = client.get("/api/integrations").text
+        for refused in (same, inside, typed):
+            assert refused.status_code == 422 and refused.json()["detail"] == COPIED
+            assert address not in refused.text
+        assert address not in listed and _secrets(app) == []
+        kept = client.post("/api/integrations", headers=headers, json={
+            "provider": "pihole", "name": "DNS", "config": {"base_url": address}, "secret_ref": "",
+            "credential": "stored", "key_action": "replace", "api_key": KEY})
+        assert kept.status_code == 201, kept.text
+        assert kept.json()["config"]["base_url"] == f"{address}/api"
+        saved = kept.json()
+        replaced = client.put(f"/api/integrations/{saved['id']}", headers=headers, json={
+            "name": "DNS", "config": {"base_url": address}, "secret_ref": "",
+            "credential": "stored", "key_action": "replace", "api_key": address,
+            "expected_secret_revision": saved["credential"]["revision"]})
+        assert replaced.status_code == 422 and replaced.json()["detail"] == COPIED
+        assert address not in replaced.text
+        assert _secrets(app, saved["id"])[0].revision == saved["credential"]["revision"]
+        assert KEY not in client.get("/api/integrations").text
+
+
 def test_length_and_character_bounds(tmp_path, request):
     """A key is one to 4096 visible characters. Anything else is refused and not repeated."""
     app, _data = _app(tmp_path, request, "sqlite")
@@ -755,7 +795,7 @@ def test_a_credential_choice_that_is_not_text_is_refused(tmp_path, request):
 def test_a_deeply_nested_body_is_refused_without_a_server_error(tmp_path, request):
     """A body that is nested past what the parser can walk is the same refusal as other bad text."""
     app, _data = _app(tmp_path, request, "sqlite")
-    nested = b"[" * 2000 + b"]" * 2000
+    nested = b"[" * 12000 + b"]" * 12000
     assert len(nested) < 32768
     with TestClient(app, raise_server_exceptions=False) as client:
         headers = live_signin(client)

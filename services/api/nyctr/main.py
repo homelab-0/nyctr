@@ -184,7 +184,7 @@ def _save_new_integration(factory, settings: Settings, actor: str, body: dict) -
     if registry.find(prepared.provider) is None:
         raise HTTPException(422, "This release has no integration with that name")
     config = _checked_config(prepared.provider, prepared.config)
-    source_credential.refuse_copied(prepared.plan, prepared.name, config)
+    source_credential.refuse_copied(prepared.plan, prepared.name, config, prepared.config)
     with factory() as db:
         row = Integration(provider=prepared.provider, name=prepared.name, config=config,
                           secret_ref=prepared.plan.secret_ref, capabilities=capabilities_for(prepared.provider))
@@ -212,7 +212,7 @@ def _save_edited_integration(factory, settings: Settings, actor: str, integratio
         if provider is None:
             raise HTTPException(422, "This release has no integration for this source, so it cannot be changed")
         config = _checked_config(row.provider, prepared.config)
-        source_credential.refuse_copied(prepared.plan, prepared.name, config)
+        source_credential.refuse_copied(prepared.plan, prepared.name, config, prepared.config)
         # Take the row's write lock first, with the collection lease's guard, then read it again:
         # nothing can change it until this request commits, and no running read is changed under.
         locked = db.execute(update(Integration).where(
