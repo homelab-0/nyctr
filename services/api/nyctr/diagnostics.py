@@ -232,6 +232,11 @@ async def diagnose_integration(provider: str, integration_id: str, config: dict,
         _failed_check(checks, "configuration", "configuration")
     db = saved_key.get()
     source = SimpleNamespace(id=integration_id, provider=provider, config=config, secret_ref=secret_ref)
+    uses_saved_key = False
+    if db is not None:
+        from .source_credential import has_secret
+
+        uses_saved_key = has_secret(db, integration_id)
     refused = None
     try:
         api_key = connector_secret(db, source)
@@ -240,11 +245,15 @@ async def diagnose_integration(provider: str, integration_id: str, config: dict,
     if refused:
         _failed_check(checks, "secret", "secret", refused)
     elif api_key and api_key.strip() and not any(character in api_key for character in "\r\n"):
-        _set_check(checks, "secret", "passed", "secret",
+        summary = ("A saved key is available. Whether the source accepts it is checked separately."
+                   if uses_saved_key else
                    "A server-side credential value is available. Whether the source accepts it is checked separately.")
+        _set_check(checks, "secret", "passed", "secret", summary)
     else:
         api_key = None
         _failed_check(checks, "secret", "secret")
+    if uses_saved_key:
+        checks["secret"] = checks["secret"].model_copy(update={"label": "Saved key"})
     error_category = None
     spent_here = False
     counts = None

@@ -100,7 +100,7 @@ def read_object(raw: bytes) -> dict:
         raise Unreadable()
     try:
         loaded = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_reject_constant)
-    except (UnicodeError, json.JSONDecodeError, ValueError, Unreadable):
+    except (UnicodeError, json.JSONDecodeError, ValueError, Unreadable, RecursionError):
         raise Unreadable() from None
     if not isinstance(loaded, dict):
         raise Unreadable()
@@ -149,18 +149,29 @@ def prepare(body: dict, *, creating: bool) -> Prepared:
     provider = ""
     if creating:
         provider = body.get("provider")
+        if isinstance(provider, str):
+            provider = provider.strip()
         if not isinstance(provider, str) or len(provider) > 32 or _PROVIDER.fullmatch(provider) is None:
             raise HTTPException(422, "This release has no integration with that name")
     reference = body["secret_ref"]
     if not isinstance(reference, str):
         raise HTTPException(422, UNREADABLE)
+    stripped = reference.strip()
+    # A name that was only spaces is not a choice to save the key on the source.
+    if reference and not stripped:
+        raise HTTPException(422, NEED_NAME)
+    reference = stripped
     if not any(key in body for key in _TOUCHED):
         if SECRET_REF.fullmatch(reference) is None:
             raise HTTPException(422, NEED_NAME)
         return Prepared(provider, name, config, Plan("server", "kept", reference, None, None))
-    if body.get("credential") not in {"stored", "server"}:
+    credential = body.get("credential")
+    if not isinstance(credential, str) or credential not in {"stored", "server"}:
         raise HTTPException(422, CHOICE)
-    action = _ACTIONS.get(body.get("key_action"))
+    action_name = body.get("key_action")
+    if not isinstance(action_name, str):
+        raise HTTPException(422, UNREADABLE)
+    action = _ACTIONS.get(action_name)
     if action is None:
         raise HTTPException(422, UNREADABLE)
     expected = _expected(body)
@@ -195,12 +206,17 @@ def _strings(value):
             yield from _strings(item)
 
 
-def refuse_copied(plan: Plan, name: str, config: dict) -> None:
-    """Refuse a key that was also typed into the name or a setting. The refusal does not repeat it."""
+def refuse_copied(plan: Plan, name: str, config: dict, submitted: dict) -> None:
+    """Refuse a key that was also typed into the name or a setting. The refusal does not repeat it.
+
+    `config` is what would be stored and `submitted` is what was typed. A source may rewrite an
+    address, so the key is refused when either one contains it.
+    """
     key = plan.api_key
     if key is None:
         return
-    if key == name or key == plan.secret_ref or any(key == item for item in _strings(config)):
+    copied = any(key in item for item in _strings(config)) or any(key in item for item in _strings(submitted))
+    if key == name or key == plan.secret_ref or copied:
         raise HTTPException(422, COPIED)
 
 
@@ -253,7 +269,9 @@ def accept_revision(db: Session, owner_id: str, plan: Plan) -> None:
             return
         raise HTTPException(409, CONFLICT)
     given = plan.expected
-    if not isinstance(given, str) or len(given) != len(current) or not hmac.compare_digest(given, current):
+    # compare_digest rejects a non-ASCII string. A revision is hex, so anything else is a mismatch.
+    if (not isinstance(given, str) or len(given) != len(current) or not given.isascii()
+            or not hmac.compare_digest(given, current)):
         raise HTTPException(409, CONFLICT)
 
 
@@ -271,7 +289,7 @@ def write(db: Session, settings, integration, plan: Plan, actor: str) -> None:
 def forget(db: Session, settings, owner_id: str) -> tuple[str, str]:
     """Remove the saved key with the source. A source with no saved key is left as it is.
 
-    A locked store refuses the removal when a key is there, and does not refuse a source that has none.
+    The saved row is deleted without opening it, so a locked key file does not block removal.
     """
     if _saved(db, owner_id) is None:
         return "server", "kept"
