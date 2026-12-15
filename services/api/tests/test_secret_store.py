@@ -569,6 +569,39 @@ def test_an_operator_file_never_replaces_a_mismatched_check_token(tmp_path):
         assert list(db.scalars(select(Secret))) == []
 
 
+def test_a_row_saved_during_reseal_keeps_the_old_token(tmp_path, monkeypatch):
+    """A row that appears while the key is synced blocks the token replacement."""
+    settings, data, factory, _decision = _ready(tmp_path)
+    path = data / "keys" / "secrets.key"
+    path.unlink()
+    held = {}
+    real_facts = secret_store._facts
+
+    def grab(db, key_path):
+        held["db"] = db
+        return real_facts(db, key_path)
+
+    def plant(_key_path):
+        held["db"].add(Secret(
+            owner_kind="integration", owner_id="office", field="api_key", binding=BINDING,
+            token="not-a-real-seal", revision="1", created_by=ACTOR, updated_by=ACTOR))
+        held["db"].flush()
+        return True
+
+    monkeypatch.setattr(secret_store, "_facts", grab)
+    with factory() as db:
+        created = secret_store.start(db, settings)
+        db.rollback()
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert created.attention == secret_key.MADE
+    monkeypatch.setattr(secret_key, "_sync_published", plant)
+    with factory() as db:
+        started = secret_store.start(db, settings)
+        assert started.state == "locked" and started.message == secret_key.DIFFERENT_KEY
+        assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
+        assert db.scalar(select(Secret.id)) is not None
+
+
 def test_a_reseal_that_cannot_sync_leaves_the_check_token(tmp_path, monkeypatch):
     """A generated key that cannot be synced does not replace the check token."""
     settings, data, factory, _decision = _ready(tmp_path)

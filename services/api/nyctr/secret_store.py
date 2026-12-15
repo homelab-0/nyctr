@@ -119,9 +119,6 @@ def start(db: Session, settings: Settings) -> secret_key.Decision:
     fresh = decision.attention == secret_key.MADE and count == 0
     reseal = (decision.action == "reseal" and decision.source == "generated" and not settings.secret_key_file
               and count == 0 and check == "mismatch" and bool(decision.location))
-    if reseal and db.scalar(select(Secret.id).limit(1)) is not None:
-        return secret_key.Decision(state="locked", message=secret_key.DIFFERENT_KEY, source=decision.source,
-                                   location=decision.location)
     if not reseal and (decision.state != "ready" or not decision.location or (check != "none" and not fresh)):
         return decision
     finished = decision
@@ -138,6 +135,10 @@ def start(db: Session, settings: Settings) -> secret_key.Decision:
         token = secret_key.seal(CHECK_PLAIN, finished.location).decode()
     except secret_key.KeyUnavailable:
         return secret_key.Decision(state="locked", message=secret_key.UNSYNCED, source=decision.source,
+                                   location=decision.location)
+    # A row saved after the snapshot still blocks the replacement. This is the last look.
+    if reseal and db.scalar(select(Secret.id).limit(1)) is not None:
+        return secret_key.Decision(state="locked", message=secret_key.DIFFERENT_KEY, source=decision.source,
                                    location=decision.location)
     current = db.get(Setting, CHECK_KEY)
     if current is not None:
