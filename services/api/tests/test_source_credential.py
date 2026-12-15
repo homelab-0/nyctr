@@ -454,3 +454,27 @@ def test_a_key_replaced_during_the_revision_read_is_never_the_old_key(tmp_path, 
         assert KEY not in used
         kept = _secrets(app, saved["id"])
         assert len(kept) == 1 and kept[0].revision != saved["credential"]["revision"]
+
+
+def test_a_blank_or_broken_server_secret_is_not_called_working(tmp_path, request, monkeypatch):
+    """A server value that is blank or contains a line break is not a key that can be sent."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    from nyctr.assistant import evidence_pack
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        created = client.post("/api/integrations", headers=headers, json={
+            "provider": "nextdns", "name": "Office DNS", "config": {"profile_id": "abc123"},
+            "secret_ref": REFERENCE})
+        assert created.status_code == 201, created.text
+        for value in ("bad\r\ncredential", "   ", "\n"):
+            monkeypatch.setenv(REFERENCE, value)
+            with app.state.session_factory() as db:
+                pack, _refs = evidence_pack(db, app.state.settings)
+            assert pack["sources"][0]["has_a_working_credential"] == "no"
+            assert value not in str(pack)
+        monkeypatch.setenv(REFERENCE, ENV_VALUE)
+        with app.state.session_factory() as db:
+            pack, _refs = evidence_pack(db, app.state.settings)
+        assert pack["sources"][0]["has_a_working_credential"] == "yes"
+        assert ENV_VALUE not in str(pack)
