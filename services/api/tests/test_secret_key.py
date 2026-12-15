@@ -854,14 +854,17 @@ def test_a_status_check_does_not_create_a_key(tmp_path):
     assert not (data / "keys").exists()
 
 
-def test_a_lock_the_system_cannot_grant_is_not_still_writing(tmp_path, monkeypatch):
-    def refuse(_descriptor, operation):
-        if operation & fcntl.LOCK_UN:
-            return None
+def descriptors():
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_a_lock_the_system_cannot_grant_is_not_still_writing(tmp_path, monkeypatch, capsys):
+    def refuse(_descriptor, _operation):
         raise OSError(37, "No locks available")
     monkeypatch.setattr(storage.fcntl, "flock", refuse)
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
+    before = descriptors()
     blocked = boot(data)
     assert blocked.state == "unavailable"
     assert blocked.message == storage.LOCK_REFUSED
@@ -870,8 +873,29 @@ def test_a_lock_the_system_cannot_grant_is_not_still_writing(tmp_path, monkeypat
     held = boot(data, secret_count=2)
     assert held.state == "locked"
     assert held.message == storage.LOCK_REFUSED
-    with pytest.raises(storage.KeyUnavailable) as error:
+    with pytest.raises(storage.KeyRefused) as error:
         storage.initialize(data / "keyring")
+    assert str(error.value) == storage.LOCK_REFUSED
     assert not isinstance(error.value, storage.KeyBusy)
-    assert storage.BUSY not in str(error.value)
     assert str(data) not in str(error.value)
+    assert storage.main(["init", str(data / "keyring")]) == 1
+    output = capsys.readouterr()
+    assert output.out == "" and output.err == storage.LOCK_REFUSED + "\n" and str(data) not in output.err
+    assert descriptors() == before
+
+
+def test_an_exclusive_lock_the_system_cannot_grant_names_the_lock(tmp_path, monkeypatch):
+    def refuse(_descriptor, operation):
+        if operation & fcntl.LOCK_SH:
+            return None
+        raise OSError(37, "No locks available")
+    monkeypatch.setattr(storage.fcntl, "flock", refuse)
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    before = descriptors()
+    blocked = boot(data)
+    assert blocked.state == "unavailable"
+    assert blocked.message == storage.LOCK_REFUSED
+    assert storage.NOWHERE not in blocked.message and storage.BUSY not in blocked.message
+    assert not (data / "keys").exists()
+    assert descriptors() == before

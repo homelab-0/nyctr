@@ -48,6 +48,11 @@ class KeyBusy(KeyUnavailable):
         ValueError.__init__(self, BUSY)
 
 
+class KeyRefused(KeyUnavailable):
+    def __init__(self):
+        ValueError.__init__(self, LOCK_REFUSED)
+
+
 def _path(path: str | Path) -> Path:
     name = Path(path)
     if not name.is_absolute() or "\x00" in str(name):
@@ -144,16 +149,15 @@ def initialize(path: str | Path) -> None:
         if not _owned(info) or info.st_mode & 0o077:
             raise KeyUnavailable()
         _initialize_at(directory, name.name)
-    except KeyBusy:
+    except (KeyBusy, KeyRefused):
         raise
     except (OSError, ValueError, TypeError):
         raise KeyUnavailable() from None
     finally:
         if opened is not None:
-            os.close(opened)
+            _close(opened)
         if lock_fd is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
+            _close(lock_fd)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -347,10 +351,17 @@ def _finish_create(keys_fd: int, path: Path) -> bool:
         time.sleep(0.2)
 
 
+def _close(descriptor: int) -> None:
+    """Close a descriptor. Closing releases any lock this process holds on it."""
+    try:
+        os.close(descriptor)
+    except OSError:
+        pass
+
 def _lock(descriptor: int, operation: int) -> bool:
     """Wait up to LOCK_WAIT for a lock. True means it is held. False means the wait ended.
 
-    Any other error is unavailable. The lock was refused, so this is not still writing.
+    Any other error is a refused lock, not a key that is still being written.
     """
     deadline = time.monotonic() + LOCK_WAIT
     while True:
@@ -363,7 +374,7 @@ def _lock(descriptor: int, operation: int) -> bool:
                 return False
             time.sleep(min(0.05, remaining))
         except OSError:
-            raise KeyUnavailable() from None
+            raise KeyRefused() from None
 
 
 def _lock_shared(data_dir: str):
@@ -376,9 +387,9 @@ def _lock_shared(data_dir: str):
         if _lock(descriptor, fcntl.LOCK_SH):
             return descriptor
     except KeyUnavailable:
-        os.close(descriptor)
+        _close(descriptor)
         raise
-    os.close(descriptor)
+    _close(descriptor)
     return False
 
 def _create_exclusive(path: Path) -> bool:
@@ -391,29 +402,23 @@ def _create_exclusive(path: Path) -> bool:
     try:
         if not _lock(anchor_fd, fcntl.LOCK_EX):
             raise KeyBusy()
-        try:
-            _mkdir_private(anchor_fd, data.name)
-            data_fd = os.open(data.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                              dir_fd=anchor_fd)
-        finally:
-            fcntl.flock(anchor_fd, fcntl.LOCK_UN)
+        _mkdir_private(anchor_fd, data.name)
+        data_fd = os.open(data.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=anchor_fd)
     finally:
-        os.close(anchor_fd)
+        _close(anchor_fd)
     try:
         if not _lock(data_fd, fcntl.LOCK_EX):
             raise KeyBusy()
+        _mkdir_private(data_fd, keys.name)
+        keys_fd = os.open(keys.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=data_fd)
         try:
-            _mkdir_private(data_fd, keys.name)
-            keys_fd = os.open(keys.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                              dir_fd=data_fd)
-            try:
-                return _finish_create(keys_fd, path)
-            finally:
-                os.close(keys_fd)
+            return _finish_create(keys_fd, path)
         finally:
-            fcntl.flock(data_fd, fcntl.LOCK_UN)
+            os.close(keys_fd)
     finally:
-        os.close(data_fd)
+        _close(data_fd)
 
 def confirm_published(decision: Decision, *, secret_count: int) -> Decision:
     """Sync a generated key and its directory. This takes no directory lock."""
@@ -459,8 +464,7 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
         writable = bool(data_dir) and not operator_file and _can_keep(data_dir)
     finally:
         if held is not None:
-            fcntl.flock(held, fcntl.LOCK_UN)
-            os.close(held)
+            _close(held)
     if (not inspect and generated and not operator_file and generated_present and not generated_usable
             and secret_count == 0):
         for _attempt in range(5):
@@ -484,6 +488,9 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
         wrote = _create_exclusive(path)
     except KeyBusy:
         return Decision(state="unavailable" if secret_count == 0 else "locked", message=BUSY,
+                        source="generated", location=str(path))
+    except KeyRefused:
+        return Decision(state="unavailable" if secret_count == 0 else "locked", message=LOCK_REFUSED,
                         source="generated", location=str(path))
     except (OSError, KeyUnavailable):
         present, usable = _generated_facts(path)
