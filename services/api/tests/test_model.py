@@ -489,7 +489,9 @@ def test_an_administrator_saves_the_model_and_the_change_is_audited_without_the_
             "key": "server", "trace": "off", "timeout_seconds": 60, "source": "deployment", "problem": None,
             "editable": True,
             "styles": ["off", "standard", "proxy", "proxy_body"], "seconds": [5, 120],
-            "hosts": ["https://first.example", "https://llm.example", "https://proxy.internal.example"]}
+            "hosts": ["https://first.example", "https://llm.example", "https://proxy.internal.example"],
+            "credential": {"source": "server", "saved": False, "saved_at": None, "saved_by": None,
+                           "revision": None, "problem": None}}
         # No trace style is named: a connection saved in the console sends a trace number only.
         unnamed = {key: value for key, value in GOOD.items() if key != "trace"}
         saved_default = {**GOOD, "trace": "standard"}
@@ -505,11 +507,12 @@ def test_an_administrator_saves_the_model_and_the_change_is_audited_without_the_
                                        .order_by(Audit.created_at))
             assert db.get(Setting, model.KEY).value == {**GOOD, "trace": "off", "timeout_seconds": 120}
         assert first.actor_id == second.actor_id and first.actor_id
+        kept = {"credential": "reference", "key_action": "kept", "field": "api_key"}
         assert first.details == {"old": {"endpoint": "https://first.example/v1", "model": "first", "secret_ref": "",
                                          "trace": "off", "timeout_seconds": 60, "source": "deployment"},
-                                 "new": saved_default}
+                                 "new": saved_default, **kept}
         assert second.details == {"old": {**saved_default, "source": "console"},
-                                  "new": {**GOOD, "trace": "off", "timeout_seconds": 120}}
+                                  "new": {**GOOD, "trace": "off", "timeout_seconds": 120}, **kept}
         assert "first-fabricated" not in client.get("/api/audit").text + saved.text
     assert endpoint.requests == []  # saving sends nothing
 
