@@ -36,13 +36,15 @@ def finding_json(row):
     return columns(row, "id title severity summary resource_ids relationship_ids evidence status")
 
 
-def integration_json(row):
-    """Expose connector configuration and secret-variable name, never the resolved credential.
+def integration_json(row, db):
+    """Expose connector configuration, the secret-variable name and credential metadata.
 
-    `provider_name`, `status_note` and `provides` come from the integration's
-    declared contract so the console never has to know a vendor by name.
+    The metadata says whether a key is saved and whether it can be used. It never
+    includes the value, its length, a mask or a fingerprint. `provider_name` and
+    `provides` come from the integration's declared contract.
     """
     from .integrations import registry
+    from .source_credential import view
 
     data = columns(row, "id provider name status last_sync last_error config secret_ref capabilities")
     provider = registry.find(row.provider)
@@ -51,6 +53,7 @@ def integration_json(row):
     data["tone"] = provider.tone if provider else "grey"
     data["maturity"] = provider.status if provider else "unknown"
     data["provides"] = [c for c in registry.CAPABILITIES if provider and c in provider.provides]
+    data["credential"] = view(db, row)
     return data
 
 

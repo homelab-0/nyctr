@@ -73,7 +73,7 @@ from .deps import (  # noqa: F401  (re-exported for callers that import them fro
     request_json,
     resource_json,
 )
-from .diagnostics import DiagnosticReport, diagnose_integration
+from .diagnostics import DiagnosticReport, diagnose_integration, saved_key
 from .links import derived_links
 from .middleware import RequestBodyLimit
 from .models import (
@@ -262,7 +262,16 @@ def create_app(settings: Settings | None = None):
     """
     settings = settings or Settings()
     engine = make_engine(settings.database_url)
-    factory = session_factory(engine)
+    opened = session_factory(engine)
+
+    def factory():
+        """One session, with the settings a saved key is opened under. The maker itself holds none."""
+        session = opened()
+        session.info["settings"] = settings
+        return session
+
+    # The collection holder and the statement listeners read the engine from this bind.
+    factory.kw = opened.kw
 
     @asynccontextmanager
     async def lifespan(app):
@@ -544,7 +553,7 @@ def create_app(settings: Settings | None = None):
         `gaps` is what each source's last stored collection could not read, as
         (id, title, summary) in its integration's words; empty when it read everything.
         """
-        return [{**integration_json(i), "gaps": last_gaps(db, i)}
+        return [{**integration_json(i, db), "gaps": last_gaps(db, i)}
                 for i in db.scalars(select(Integration).order_by(Integration.name))]
 
     @app.get("/api/integrations/catalog")
@@ -585,7 +594,7 @@ def create_app(settings: Settings | None = None):
         db.flush()
         audit(db, user.id, "integration.created", row.id, provider=row.provider, name=row.name)
         db.commit()
-        return integration_json(row)
+        return integration_json(row, db)
 
     @app.put("/api/integrations/{integration_id}")
     def edit_integration(integration_id: str, body: IntegrationEdit, user=Depends(admin),
@@ -637,7 +646,7 @@ def create_app(settings: Settings | None = None):
         if not fields or (moves and row.last_sync is not None):
             db.rollback()
             if not fields:
-                return integration_json(row)
+                return integration_json(row, db)
             raise HTTPException(409, MOVED_SOURCE)
         row.name, row.config, row.secret_ref = body.name, config, body.secret_ref
         if moves:
@@ -645,7 +654,7 @@ def create_app(settings: Settings | None = None):
             clear_lease(row)
         audit(db, user.id, "integration.updated", integration_id, provider=row.provider, fields=fields, retest=moves)
         db.commit()
-        return integration_json(row)
+        return integration_json(row, db)
 
     @app.get("/api/integrations/{integration_id}/removal")
     def removal_preview(integration_id: str, _user=Depends(admin), db: Session = Depends(get_db)):
@@ -762,6 +771,7 @@ def create_app(settings: Settings | None = None):
             # hand back the status that edit left, not the one read before it.
             previous_status, previous_started_at = _settled_status(db, integration), None
             previous_error = integration.last_error
+        token = saved_key.set(db)
         try:
             report = await diagnose_integration(integration.provider, integration_id,
                                                 integration.config, integration.secret_ref)
@@ -774,6 +784,7 @@ def create_app(settings: Settings | None = None):
         finally:
             # Use a fresh session so a failed or cancelled request cannot prevent
             # best-effort release, and never overwrite another operation's lease.
+            saved_key.reset(token)
             db.rollback()
             with factory() as release_db:
                 release_db.execute(update(Integration).where(
@@ -804,6 +815,8 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(409, "A collection is already running")
         if error == "replaced":
             raise HTTPException(409, "The source was changed while it was being read, so nothing was stored")
+        if error in {secret_store.LOCKED, secret_store.UNUSABLE}:
+            raise HTTPException(409, error)
         if error:
             raise HTTPException(502, error)
         # Deterministic analysis and the written guest rule run on the stored evidence.

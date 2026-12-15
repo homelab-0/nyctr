@@ -209,6 +209,18 @@ def attention(db: Session, settings: Settings) -> list[dict[str, Any]]:
     return sorted(items, key=lambda x: order[x["severity"]])
 
 
+def _credential_works(db: Session, integration) -> str:
+    """Whether this source has a key that can be sent. The pack gets yes or no and nothing else."""
+    from .connector_secret import connector_secret
+    from .secret_store import Locked, Unusable
+
+    try:
+        value = connector_secret(db, integration)
+    except (Locked, Unusable):
+        return "no"
+    return "yes" if value else "no"
+
+
 def evidence_pack(db: Session, settings: Settings, focus: Finding | None = None):
     """Build the bounded, redacted evidence a model may see, and the map from short refs to real items."""
     refs: dict[str, dict[str, str]] = {}
@@ -269,7 +281,8 @@ def evidence_pack(db: Session, settings: Settings, focus: Finding | None = None)
             "recent": [_clean(t["text"], 120) for t in guest["timeline"][:5]]})
     pack["sources"] = [{"ref": ref("s", "source", i.id, i.name), "kind": "source", "name": _clean(i.name, 80),
                         "provider": i.provider, "status": i.status,
-                        "last_collected": utc(i.last_sync).isoformat(timespec="minutes") if i.last_sync else None}
+                        "last_collected": utc(i.last_sync).isoformat(timespec="minutes") if i.last_sync else None,
+                        "has_a_working_credential": _credential_works(db, i)}
                        for i in db.scalars(select(Integration))]
     pack["suggested_permanent"] = [{"domain": _clean(s["domain"], 120), "times_opened": s["times"]}
                                    for s in suggestions(db)[:10]]

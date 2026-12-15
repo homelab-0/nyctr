@@ -236,6 +236,18 @@ def _row(db: Session, owner_kind: str, owner_id: str, field: str) -> Secret | No
         Secret.owner_kind == owner_kind, Secret.owner_id == owner_id, Secret.field == field))
 
 
+def describe(db: Session, *, owner_kind: str, owner_id: str, field: str) -> dict | None:
+    """Revision and who last saved this key. None when no row could be there. Never the value."""
+    try:
+        _owner(owner_kind, owner_id, field)
+    except Unusable:
+        return None
+    row = _row(db, owner_kind, owner_id, field)
+    if row is None:
+        return None
+    return {"revision": row.revision, "updated_at": row.updated_at, "updated_by": row.updated_by}
+
+
 def put(db: Session, settings: Settings, *, owner_kind: str, owner_id: str, field: str, binding: str,
         value: str, actor: str) -> str:
     _owner(owner_kind, owner_id, field)

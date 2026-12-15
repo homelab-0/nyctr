@@ -37,6 +37,7 @@ from .deps import admin, columns, get_db
 from .integrations import registry
 from .models import GuestAction, GuestPass, Integration, Observation, Resource, Sighting, User, utc, utcnow
 from .policy import GuestRule, get_rule
+from .secret_store import Locked, Unusable
 from .security import audit
 
 router = APIRouter(prefix="/api")
@@ -255,7 +256,10 @@ def _target(db: Session, device_or_integration) -> tuple[Integration, str, str |
     if integration is None or site is None:
         raise HTTPException(409, "Nyctr cannot tell which site this belongs to. Collect the source first, "
                                  "or set a site on it.")
-    key = connector_secret(integration)
+    try:
+        key = connector_secret(db, integration)
+    except (Locked, Unusable) as error:
+        raise HTTPException(409, str(error)) from None
     return integration, site.source_id, key
 
 

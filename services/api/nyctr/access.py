@@ -53,6 +53,7 @@ from .models import (
     utcnow,
 )
 from .policy import AccessRule, GuestRule, get_list, get_rule, put_list, put_rule
+from .secret_store import Locked, Unusable
 from .security import audit
 from .sites import site_of
 
@@ -70,9 +71,16 @@ def lease_json(row: Lease, names: dict[str, str] | None = None) -> dict:
     return data
 
 
-def _secret(integration: Integration) -> str | None:
-    """Resolve the connector secret by its restricted reference, or None when it is not configured."""
-    return connector_secret(integration) or None
+def _secret(integration: Integration, db=None) -> str | None:
+    """Resolve the connector key, or None when no server secret is configured.
+
+    A saved key that is locked or no longer matches where the source reads raises
+    that plain refusal. `db` is optional so a unit check of a server name still works.
+    """
+    try:
+        return connector_secret(db, integration) or None
+    except (Locked, Unusable) as error:
+        raise IntegrationError(str(error), category="secret") from None
 
 
 def _scope(integration: Integration | None) -> str:
@@ -209,7 +217,7 @@ async def open_lease(db: Session, settings: Settings, *, integration: Integratio
     elif mode == "enabled":
         try:
             claim = claim or await hold_entry(db, settings, integration, domain)
-            key = _secret(integration)
+            key = _secret(integration, db)
             # An entry is Nyctr's too while an earlier attempt of Nyctr's own is still on record for it: the add
             # that attempt sent may have landed since, and must not be taken for an entry that was there before.
             shared = db.scalar(select(Lease.id).where(
@@ -530,7 +538,7 @@ async def hold_entry(db: Session, settings: Settings, integration: Integration |
     if not integration or not opener or settings.write_mode(integration.provider) != "enabled":
         return None
     require_collected(integration)
-    key = _secret(integration)
+    key = _secret(integration, db)
     if not key:
         raise IntegrationError(f"The secret for {integration.name} is not configured on the server.",
                                category="secret")
@@ -644,12 +652,16 @@ async def end_lease(db: Session, settings: Settings, lease: Lease, reason: str, 
         # exception another copy is ending at this moment is either marked first or not counted.
         others = lease.status in OPEN and db.scalar(select(func.count()).select_from(Lease).where(*using))
         integration = db.get(Integration, lease.integration_id) if lease.integration_id else None
-        key = _secret(integration) if integration else None
+        try:
+            key = _secret(integration, db) if integration else None
+        except IntegrationError as error:
+            # The claim is already committed. Record the refusal and give it back; do not leave it held.
+            key, failure = None, str(error)
         opener = _opener(integration)
         asked = False  # Whether what failed was the question before passing on, not a removal.
-        if others and not key:  # The source cannot be asked: as a read that failed, nothing is ended.
+        if others and not key and not failure:  # The source cannot be asked: as a read that failed, nothing is ended.
             asked, failure = True, "The source's secret is not configured on the server."
-        elif others and getattr(opener, "domain_listed", None):
+        elif others and not failure and getattr(opener, "domain_listed", None):
             try:
                 there = await opener.domain_listed(integration.config, key, lease.domain)
             except IntegrationError as error:
