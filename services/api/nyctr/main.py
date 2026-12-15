@@ -136,23 +136,48 @@ def _settled_status(db: Session, integration: Integration) -> str:
 # The edit form shows the same sentence (FIXED_SOURCE in the web app's Integrations page).
 MOVED_SOURCE = ("This source has already collected, so where it reads can no longer change. "
                 "To read from somewhere else, add a new source. Its name and numeric settings can still change.")
+_COLLECTING = "This source is being collected or tested right now. Try again when that has finished."
 
 
-class IntegrationEdit(InputModel):
-    """Accept what may change on a saved source. The kind of source is not among it."""
-    name: str = Field(min_length=1, max_length=160)
-    config: dict
-    secret_ref: str = Field(pattern=r"^NYCTR_CONNECTOR_SECRET_[A-Z0-9_]{1,100}$")
+async def _integration_body(request: Request) -> dict:
+    """Read the integration body after auth. A secret in a body that cannot be read is not echoed."""
+    from .source_credential import UNREADABLE, Unreadable, read_object
+
+    try:
+        return read_object(await request.body())
+    except Unreadable:
+        raise HTTPException(422, UNREADABLE) from None
+
+
+def _checked_config(provider: str, config: dict) -> dict:
+    """Validate one source's settings. The integration's own wording names the rule, never a value."""
+    from .integrations import IntegrationError, validate_config
+
+    try:
+        return validate_config(provider, config)
+    except IntegrationError as error:
+        raise HTTPException(422, f"Not saved. {error}") from None
+    except ValueError:
+        raise HTTPException(422, "Not saved. Check the settings and try again.") from None
+
+
+def _apply_secret(db: Session, call):
+    """Run a secret-store step. A refusal rolls the source change back with it."""
+    from .secret_store import Locked, Unusable
+
+    try:
+        return call()
+    except (Locked, Unusable) as error:
+        db.rollback()
+        raise HTTPException(409, str(error)) from None
+    except HTTPException:
+        db.rollback()
+        raise
 
 
 class RemovalInput(InputModel):
     """The source's name, typed by the administrator to confirm its removal."""
     name: str = Field(min_length=1, max_length=160)
-
-
-class IntegrationInput(IntegrationEdit):
-    """Accept any registered integration and a constrained server-side secret reference."""
-    provider: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9_]+$")
 
 
 class RequestInput(InputModel):
@@ -570,58 +595,58 @@ def create_app(settings: Settings | None = None):
                               for provider in registry.providers().values()]}
 
     @app.post("/api/integrations", status_code=201)
-    def add_integration(body: IntegrationInput, user=Depends(admin), db: Session = Depends(get_db)):
+    async def add_integration(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
         """Persist a validated read-only connector and audit its creation for a live administrator.
 
-        Demo mode returns 409. Invalid provider configuration returns a sanitized
-        422 response; the secret stays in the server environment and is not copied.
+        Demo mode returns 409 before the body is read. A typed key is saved in the same
+        transaction as the source. Invalid configuration returns a sanitized 422.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "Live integration setup is disabled in demo mode")
-        from .integrations import IntegrationError, capabilities_for, registry, validate_config
-        if registry.find(body.provider) is None:
+        from . import source_credential
+        from .integrations import capabilities_for, registry
+
+        prepared = source_credential.prepare(await _integration_body(request), creating=True)
+        if registry.find(prepared.provider) is None:
             raise HTTPException(422, "This release has no integration with that name")
-        try:
-            config = validate_config(body.provider, body.config)
-        except IntegrationError as error:
-            # The integration's own wording, as an edit answers: the rule that failed, never a value.
-            raise HTTPException(422, f"Not saved. {error}") from None
-        except ValueError:
-            raise HTTPException(422, "Not saved. Check the settings and try again.") from None
-        row = Integration(provider=body.provider, name=body.name, config=config,
-                          secret_ref=body.secret_ref, capabilities=capabilities_for(body.provider))
+        config = _checked_config(prepared.provider, prepared.config)
+        source_credential.refuse_copied(prepared.plan, prepared.name, config)
+        row = Integration(provider=prepared.provider, name=prepared.name, config=config,
+                          secret_ref=prepared.plan.secret_ref, capabilities=capabilities_for(prepared.provider))
         db.add(row)
         db.flush()
-        audit(db, user.id, "integration.created", row.id, provider=row.provider, name=row.name)
+        _apply_secret(db, lambda: source_credential.accept_revision(db, row.id, prepared.plan))
+        _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, user.id))
+        audit(db, user.id, "integration.created", row.id, provider=row.provider, name=row.name,
+              **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
         db.commit()
         return integration_json(row, db)
 
     @app.put("/api/integrations/{integration_id}")
-    def edit_integration(integration_id: str, body: IntegrationEdit, user=Depends(admin),
-                         db: Session = Depends(get_db)):
+    async def edit_integration(integration_id: str, request: Request, user=Depends(admin),
+                               db: Session = Depends(get_db)):
         """Change a saved source, validated as a new one is; a refused change leaves the row untouched.
 
         Name and numeric settings change at any time and keep the status. Where it reads (other
-        settings, secret name) changes only until it first stores a collection (`last_sync` set,
-        partial included) and sends it back to "configured"; after that, add a new source. The
-        audit record names changed fields, never values. No credential is read here.
+        settings, or one server secret name for another) changes only until it first stores a
+        collection and sends it back to "configured"; after that, add a new source. Replacing a
+        typed key is allowed after collection and sends it back to "configured". The audit record
+        names changed fields, never values.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "Sources cannot be changed in the demo workspace")
+        from . import source_credential
         from .integrations import IntegrationError, registry, validate_config
+
         row = db.get(Integration, integration_id)
         if not row:
             raise HTTPException(404, "Integration not found")
         provider = registry.find(row.provider)
         if provider is None:
             raise HTTPException(422, "This release has no integration for this source, so it cannot be changed")
-        try:
-            config = validate_config(row.provider, body.config)
-        except IntegrationError as error:
-            # The integration's own wording: it states the rule that failed and repeats no value.
-            raise HTTPException(422, f"Not saved. {error}") from None
-        except ValueError:
-            raise HTTPException(422, "Not saved. Check the settings and try again.") from None
+        prepared = source_credential.prepare(await _integration_body(request), creating=False)
+        config = _checked_config(row.provider, prepared.config)
+        source_credential.refuse_copied(prepared.plan, prepared.name, config)
         # Take the row's write lock first, with the collection lease's guard, then read it again:
         # nothing can change it until this request commits, and no running read is changed under.
         locked = db.execute(update(Integration).where(
@@ -629,8 +654,7 @@ def create_app(settings: Settings | None = None):
         ).values(name=Integration.name).execution_options(synchronize_session="fetch"))
         if locked.rowcount != 1:
             db.rollback()
-            raise HTTPException(409, "This source is being collected or tested right now. "
-                                     "Try again when that has finished.")
+            raise HTTPException(409, _COLLECTING)
         db.refresh(row)
         if row.status == "syncing":
             settle_abandoned(db, row, NO_SIGN)
@@ -639,20 +663,27 @@ def create_app(settings: Settings | None = None):
         except (IntegrationError, ValueError):
             before = row.config
         settings_changed = sorted(key for key in set(before) | set(config) if before.get(key) != config.get(key))
-        fields = ((["name"] if body.name != row.name else []) + [f"config.{key}" for key in settings_changed]
-                  + (["secret_ref"] if body.secret_ref != row.secret_ref else []))
+        fields = ((["name"] if prepared.name != row.name else []) + [f"config.{key}" for key in settings_changed]
+                  + (["secret_ref"] if prepared.plan.secret_ref != row.secret_ref else []))
         kinds = {field.key: field.kind for field in provider.fields}
-        moves = "secret_ref" in fields or any(kinds.get(key) != "number" for key in settings_changed)
-        if not fields or (moves and row.last_sync is not None):
+        old_ref, new_ref = row.secret_ref or "", prepared.plan.secret_ref or ""
+        server_name_change = old_ref != new_ref and bool(old_ref) and bool(new_ref)
+        moves = server_name_change or any(kinds.get(key) != "number" for key in settings_changed)
+        if moves and row.last_sync is not None:
             db.rollback()
-            if not fields:
-                return integration_json(row, db)
             raise HTTPException(409, MOVED_SOURCE)
-        row.name, row.config, row.secret_ref = body.name, config, body.secret_ref
-        if moves:
+        if not fields and prepared.plan.action == "kept":
+            db.rollback()
+            return integration_json(row, db)
+        _apply_secret(db, lambda: source_credential.accept_revision(db, integration_id, prepared.plan))
+        row.name, row.config, row.secret_ref = prepared.name, config, prepared.plan.secret_ref
+        _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, user.id))
+        retest = moves or prepared.plan.action in {"replaced", "removed"}
+        if retest:
             row.status, row.last_error = "configured", None
             clear_lease(row)
-        audit(db, user.id, "integration.updated", integration_id, provider=row.provider, fields=fields, retest=moves)
+        audit(db, user.id, "integration.updated", integration_id, provider=row.provider, fields=fields,
+              retest=retest, **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
         db.commit()
         return integration_json(row, db)
 
@@ -704,9 +735,12 @@ def create_app(settings: Settings | None = None):
         if refusal:
             db.rollback()
             raise HTTPException(409, refusal)
+        from . import source_credential
+
+        credential, action = _apply_secret(db, lambda: source_credential.forget(db, settings, integration_id))
         removal.remove(db, row, user.id)
         audit(db, user.id, "integration.removed", integration_id, name=counts["name"], provider=counts["provider"],
-              removed=counts["remove"])
+              removed=counts["remove"], **source_credential.recorded(credential, action))
         db.commit()
         return counts
 

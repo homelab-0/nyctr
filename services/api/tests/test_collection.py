@@ -185,7 +185,8 @@ def test_refused_credential_after_rows_were_read_fails_and_stores_none_of_them(t
         assert collection_audits(client, id_) == [("integration.collection_failed", {"name": "DNS", "why": source["last_error"]})]
         with client.app.state.session_factory() as db:
             added = db.scalar(select(Audit).where(Audit.action == "integration.created", Audit.target_id == id_))
-            assert added.details == {"provider": "nextdns", "name": "DNS"}
+            assert added.details == {"provider": "nextdns", "name": "DNS", "credential": "server",
+                                     "key_action": "kept", "field": "api_key"}
 
 
 def test_sync_requires_configured_secret(tmp_path):

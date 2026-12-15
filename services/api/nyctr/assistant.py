@@ -218,7 +218,10 @@ def _credential_works(db: Session, integration) -> str:
         value = connector_secret(db, integration)
     except (Locked, Unusable):
         return "no"
-    return "yes" if value else "no"
+    # A blank value or a line break cannot be sent. The pack still gets only yes or no.
+    if not value or not value.strip() or any(character in value for character in "\r\n"):
+        return "no"
+    return "yes"
 
 
 def evidence_pack(db: Session, settings: Settings, focus: Finding | None = None):

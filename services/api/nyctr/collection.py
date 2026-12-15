@@ -688,6 +688,14 @@ def _still_holds(db, integration_id: str, started, holder) -> bool:
     ).values(sync_heartbeat=db_now(db.get_bind())).execution_options(synchronize_session=False)).rowcount == 1
 
 
+def _saved_revision(db, integration_id: str):
+    """The saved key's revision, or None when this source has no saved key."""
+    from .secret_store import describe
+
+    found = describe(db, owner_kind="integration", owner_id=integration_id, field="api_key")
+    return None if found is None else found["revision"]
+
+
 def _saved_or_server(db, integration):
     """The key to send, or `(None, reason)`. A saved key never falls back to the environment.
 
@@ -728,6 +736,9 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         integration = db.get(Integration, integration_id)
         if not integration:
             return None, "missing"
+        # Read the revision before opening the key. A replace that commits between the two
+        # leaves the new key beside the old revision, and the check after the lease sends nothing.
+        read_revision = _saved_revision(db, integration.id)
         api_key, problem = _saved_or_server(db, integration)
         if problem:
             return None, problem
@@ -768,6 +779,13 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
                 clear_lease(integration)
                 db.commit()
                 return None, problem or "secret"
+        if _saved_revision(db, integration.id) != read_revision:
+            # The saved key was replaced after this read opened it. The value in hand is the old
+            # one, so send nothing and leave the retest the replace asked for.
+            integration.status = "configured"
+            clear_lease(integration)
+            db.commit()
+            return None, "replaced"
         # Nobody else stores for this source while the lease is held, so its last record is final.
         since, earlier = _resume_from(db, integration)
         name, clock, stored = integration.name, time.monotonic(), []
