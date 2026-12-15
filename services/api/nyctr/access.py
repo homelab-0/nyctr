@@ -652,12 +652,16 @@ async def end_lease(db: Session, settings: Settings, lease: Lease, reason: str, 
         # exception another copy is ending at this moment is either marked first or not counted.
         others = lease.status in OPEN and db.scalar(select(func.count()).select_from(Lease).where(*using))
         integration = db.get(Integration, lease.integration_id) if lease.integration_id else None
-        key = _secret(integration, db) if integration else None
+        try:
+            key = _secret(integration, db) if integration else None
+        except IntegrationError as error:
+            # The claim is already committed. Record the refusal and give it back; do not leave it held.
+            key, failure = None, str(error)
         opener = _opener(integration)
         asked = False  # Whether what failed was the question before passing on, not a removal.
-        if others and not key:  # The source cannot be asked: as a read that failed, nothing is ended.
+        if others and not key and not failure:  # The source cannot be asked: as a read that failed, nothing is ended.
             asked, failure = True, "The source's secret is not configured on the server."
-        elif others and getattr(opener, "domain_listed", None):
+        elif others and not failure and getattr(opener, "domain_listed", None):
             try:
                 there = await opener.domain_listed(integration.config, key, lease.domain)
             except IntegrationError as error:

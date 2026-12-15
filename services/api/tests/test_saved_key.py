@@ -1,5 +1,6 @@
 """A saved connector key is read through the store. Nothing here can type one in."""
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -9,11 +10,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from nyctr.access import _secret
+from nyctr.access import _secret, end_lease
 from nyctr.assistant import evidence_pack
 from nyctr.guests import _target
 from nyctr.integrations import IntegrationError, Snapshot
-from nyctr.models import Integration, Resource, Secret, utcnow
+from nyctr.models import Integration, Lease, Resource, Secret, Setting, utcnow
 from nyctr.presence import _holders
 from nyctr.secret_store import LOCKED, UNUSABLE, key_path, put
 from nyctr.source_credential import binding_for
@@ -168,3 +169,32 @@ def test_a_server_secret_still_collects_when_nothing_is_saved(tmp_path, monkeypa
             pack, _refs = evidence_pack(db, app.state.settings)
         dns = next(item for item in pack["sources"] if item["name"] == "Office DNS")
         assert dns["has_a_working_credential"] == "yes" and ENV_VALUE not in str(pack)
+
+
+def test_ending_a_lease_records_a_locked_key_and_releases_the_claim(tmp_path, monkeypatch):
+    """A locked saved key refuses the ending, records that sentence, and does not leave the claim held."""
+    app = live_app(tmp_path)
+    calls = []
+    monkeypatch.setattr("nyctr.integrations.core.make_http_client", lambda key: calls.append(key))
+    with TestClient(app):
+        seed_live_member(app)
+        _save(app, "dns", "nextdns", DNS, CANARY)
+        with app.state.session_factory() as db:
+            lease = Lease(integration_id="dns", domain="gallery.example", execution="applied", owned=True)
+            db.add(lease)
+            db.commit()
+            lease_id = lease.id
+        _lock(app)
+
+        async def scenario():
+            with app.state.session_factory() as db:
+                result = await end_lease(db, app.state.settings, db.get(Lease, lease_id), "expired")
+                db.commit()
+                return result
+
+        assert asyncio.run(scenario()) is False
+        with app.state.session_factory() as db:
+            row = db.get(Lease, lease_id)
+            assert row.status == "active" and row.last_error == LOCKED
+            assert list(db.scalars(select(Setting.key).where(Setting.key.startswith("ending:")))) == []
+        assert calls == []
