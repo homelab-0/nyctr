@@ -285,13 +285,15 @@ def _hold(db: Session) -> None:
 
 def _choice(db: Session, settings: Settings, now: InForce) -> str:
     """The credential this connection uses. The server's own key counts only when one would be sent."""
-    if now.unusable or now.source != "console":
-        return "server" if now.connected and now.source != "console" and _key(now, settings) else "none"
+    if now.source != "console":
+        return "server" if now.connected and _key(now, settings) else "none"
     row = db.get(Setting, KEY)
     value = row.value if row is not None else None
     if not isinstance(value, dict):
         return "none"
     named = value.get("credential")
+    if now.unusable:
+        return "stored" if named == "stored" else "none"
     if isinstance(named, str) and named in model_credential.KINDS:
         return named
     if "credential" in value:
@@ -363,10 +365,7 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
 
 
 def problem(connection: InForce, settings: Settings, db: Session | None = None) -> str | None:
-    """Say in plain words why the model that was set cannot be used now, or None when it can.
-
-    A typed key is opened only after the host check has allowed the endpoint. The value is discarded.
-    """
+    """Say in plain words why the model that was set cannot be used now, or None when it can."""
     if connection.unusable:
         return connection.unusable
     if connection.source != "console":
@@ -503,9 +502,6 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
     A call about a subject needs `db`, to read this installation's trace key. The key
     is not made here. The caller's session is only passed on: nothing here commits it
     or rolls it back. `current_trace` is set to this call's trace id, or to none.
-
-    A saved typed key sends nothing and no other key is used in its place. The choice
-    is read on a session that closes before anything is sent.
 
     Raises Refused, before anything is sent, when the connection may not be
     used. Raises ModelError when no usable answer came back: `refused` (with

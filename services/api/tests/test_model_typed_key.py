@@ -211,6 +211,9 @@ def test_a_typed_key_is_replaced_kept_and_removed_and_an_old_body_cannot_wipe_it
         assert saved_secret(app)["revision"] == revision and saved_setting(app)["endpoint"] == "https://llm.example/v1"
         with app.state.session_factory() as db:
             row = db.get(Setting, model.KEY)
+            row.value = {**row.value, "endpoint": ""}
+            db.commit()
+            assert client.get("/api/model").json()["credential"]["revision"] == revision
             row.value = {**row.value, "endpoint": "https://llm.example/v1/moved"}
             db.commit()
         broken = client.get("/api/model").json()
