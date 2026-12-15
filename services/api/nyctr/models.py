@@ -300,6 +300,23 @@ class Setting(Base):
     updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
+class Secret(Base):
+    """One saved key. The token is ciphertext bound to its owner; the value is never a column."""
+    __tablename__ = "secrets"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True, default=uid)
+    owner_kind: Mapped[str] = mapped_column(String(20))
+    owner_id: Mapped[str] = mapped_column(String(128))
+    field: Mapped[str] = mapped_column(String(40))
+    binding: Mapped[str] = mapped_column(String(64))
+    token: Mapped[str] = mapped_column(Text)
+    revision: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(128))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(128))
+    __table_args__ = (UniqueConstraint("owner_kind", "owner_id", "field", name="uq_secrets_owner_field"),)
+
+
 class Lease(Base):
     """Record one DNS exception Nyctr is responsible for, from decision to verified end.
 

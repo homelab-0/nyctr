@@ -1,10 +1,12 @@
 """Encryption key files: protected reads, explicit creation, and first-start rules."""
 
 import base64
+import fcntl
 import os
 import stat
 import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
@@ -704,7 +706,9 @@ def test_a_key_is_not_ready_until_its_file_is_synced(tmp_path, monkeypatch):
     first = boot(data)
     assert first.state == "locked" and first.message == DAMAGED and first.attention == ""
     assert storage.unseal(storage.seal(CANARY, path), path) == CANARY
-    assert boot(data).state == "locked" and boot(data, secret_count=3).message == UNSYNCED
+    reused = boot(data)
+    assert reused.state == "locked" and reused.message == UNSYNCED
+    assert boot(data, secret_count=3).message == UNSYNCED
     monkeypatch.setattr(os, "fsync", real)
     restored = boot(data)
     assert restored.state == "ready" and restored.attention == "" and path.read_bytes()
@@ -732,7 +736,7 @@ def test_a_reused_key_stays_locked_when_its_sync_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", fail)
     decision = boot(data)
-    assert decision.state == "locked" and decision.message == DAMAGED and decision.attention == ""
+    assert decision.state == "locked" and decision.message == UNSYNCED and decision.attention == ""
 
 def test_two_startup_processes_create_one_file_and_both_read_it(tmp_path):
     _race(tmp_path / "data")
@@ -772,3 +776,102 @@ def test_data_dir_follows_the_sqlite_file_and_ignores_the_old_key_name(tmp_path,
     forced = Settings(database_url=f"sqlite:///{tmp_path}/app.db")
     assert forced.data_dir == str(tmp_path / "kept") and forced.data_dir_mounted is True
     assert forced.secret_key_file == ""
+def test_a_bad_mountinfo_row_fails_closed_beside_a_matching_row(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    real_lstat, real_read = os.lstat, Path.read_bytes
+    def shifted(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) != str(data):
+            return info
+        return os.stat_result([*info[:2], info.st_dev + 1, *info[3:]])
+    monkeypatch.setattr(os, "lstat", shifted)
+    shifted_dev = real_lstat(data).st_dev + 1
+    token = f"{os.major(shifted_dev)}:{os.minor(shifted_dev)}"
+    good = f"2 1 {token} / /data rw - ext4 /dev/data rw\n".encode()
+    bad = b"not a table\n"
+    def show(payload):
+        def read(self, *args, **kwargs):
+            if str(self) == "/proc/self/mountinfo":
+                return payload
+            return real_read(self, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_bytes", read)
+    for payload in (bad + good, good + bad, good + b"\n" + bad):
+        show(payload)
+        assert boot(data, require_mount=True).state == "unavailable"
+        assert not (data / "keys").exists()
+
+
+def test_a_held_data_directory_lock_ends_without_creating_a_key(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(storage, "LOCK_WAIT", 0.2)
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    held = os.open(data, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        started = time.monotonic()
+        blocked = boot(data)
+        assert time.monotonic() - started < 2
+        assert blocked.state == "unavailable"
+        assert blocked.message == storage.BUSY
+        locked = boot(data, secret_count=2)
+        assert locked.state == "locked" and locked.message == storage.BUSY
+        with pytest.raises(storage.KeyBusy) as error:
+            storage.initialize(data / "keys" / "secrets.key")
+        assert str(error.value) == storage.BUSY and str(data) not in str(error.value)
+        assert storage.main(["init", str(data / "keyring")]) == 1
+        output = capsys.readouterr()
+        assert output.out == "" and output.err == storage.BUSY + "\n" and str(data) not in output.err
+        assert not (data / "keys").exists()
+    finally:
+        fcntl.flock(held, fcntl.LOCK_UN)
+        os.close(held)
+    ready = boot(data)
+    assert ready.state == "ready"
+    assert (data / "keys" / "secrets.key").is_file()
+
+
+def test_a_key_written_by_another_process_is_ready_without_the_notice(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    def other(path):
+        path.parent.mkdir(mode=0o700)
+        ring(path, Fernet.generate_key())
+        raise OSError("lost")
+    monkeypatch.setattr(storage, "_create_exclusive", other)
+    decision = boot(data)
+    assert decision.state == "ready"
+    assert decision.attention == ""
+    assert (data / "keys" / "secrets.key").is_file()
+
+
+def test_a_status_check_does_not_create_a_key(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    decision = boot(data, create=False)
+    assert decision.state == "unavailable"
+    assert decision.message == storage.PENDING
+    assert not (data / "keys").exists()
+
+
+def test_a_lock_the_system_cannot_grant_is_not_still_writing(tmp_path, monkeypatch):
+    def refuse(_descriptor, operation):
+        if operation & fcntl.LOCK_UN:
+            return None
+        raise OSError(37, "No locks available")
+    monkeypatch.setattr(storage.fcntl, "flock", refuse)
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    blocked = boot(data)
+    assert blocked.state == "unavailable"
+    assert blocked.message == storage.LOCK_REFUSED
+    assert storage.NOWHERE not in blocked.message
+    assert not (data / "keys").exists()
+    held = boot(data, secret_count=2)
+    assert held.state == "locked"
+    assert held.message == storage.LOCK_REFUSED
+    with pytest.raises(storage.KeyUnavailable) as error:
+        storage.initialize(data / "keyring")
+    assert not isinstance(error.value, storage.KeyBusy)
+    assert storage.BUSY not in str(error.value)
+    assert str(data) not in str(error.value)
