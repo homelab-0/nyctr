@@ -198,6 +198,11 @@ def decide(*, demo: bool, operator_file: str, operator_usable: bool | None, gene
     if generated_present:
         if generated_usable and secrets_open and check != "mismatch":
             return Decision(state="ready", message=generated_file, source="generated", location=generated_file)
+        # No saved row is protected by a token that does not open. Start may replace that token.
+        # Readers stay locked until the replacement is committed. A saved row never takes this path.
+        if generated_usable and check == "mismatch" and secret_count == 0:
+            return Decision(state="locked", message=DIFFERENT_KEY, source="generated",
+                            location=generated_file, action="reseal")
         if generated_usable:
             message = DIFFERENT_KEY
         elif secret_count == 0:
@@ -358,6 +363,7 @@ def _close(descriptor: int) -> None:
     except OSError:
         pass
 
+
 def _lock(descriptor: int, operation: int) -> bool:
     """Wait up to LOCK_WAIT for a lock. True means it is held. False means the wait ended.
 
@@ -416,7 +422,7 @@ def _create_exclusive(path: Path) -> bool:
         try:
             return _finish_create(keys_fd, path)
         finally:
-            os.close(keys_fd)
+            _close(keys_fd)
     finally:
         _close(data_fd)
 
