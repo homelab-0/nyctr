@@ -6,7 +6,7 @@ from sqlalchemy.pool import StaticPool
 
 from .models import Base, SchemaVersion
 
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 
 # Schema 2 adds access decisions, leases, guest control and generated insights.
 _V2_TABLES = ("settings", "leases", "device_links", "guest_passes", "guest_actions", "sightings", "insights")
@@ -18,6 +18,8 @@ _V6_TABLES = ("analyses",)
 _V7_TABLES = ("notices",)
 # Schema 9 adds the hourly statement quota. The request basis and the statement's device are columns.
 _V9_TABLES = ("statement_quotas",)
+# Schema 10 adds the saved-key table. Nothing that already exists is altered.
+_V10_TABLES = ("secrets",)
 _V2_COLUMNS = {
     "observations": ("reason_codes", "source_device_id"),
     "access_requests": ("risk_score", "risk_category", "risk_factors", "decided_by", "decision_note",
@@ -248,6 +250,26 @@ def _replace_request_uniqueness(connection) -> None:
     _ensure_statement_indexes(connection)
 
 
+def _upgrade_to_10(connection):
+    """Add secrets beside access_requests. A same-named table in an earlier schema is left alone."""
+    if connection.dialect.name != "postgresql":
+        if "secrets" not in inspect(connection).get_table_names():
+            Base.metadata.create_all(connection, tables=[Base.metadata.tables["secrets"]])
+    else:
+        schema_name = _postgres_access_requests(connection)[1]
+        qualified = f"{_quote_ident(schema_name)}.secrets"
+        present = connection.execute(text("SELECT to_regclass(:qualified)"), {"qualified": qualified}).scalar()
+        if present is None:
+            previous = connection.execute(text("SELECT current_setting('search_path')")).scalar()
+            connection.execute(
+                text("SELECT set_config('search_path', :path, true)"), {"path": _quote_ident(schema_name)})
+            try:
+                Base.metadata.create_all(connection, tables=[Base.metadata.tables["secrets"]])
+            finally:
+                connection.execute(text("SELECT set_config('search_path', :path, true)"), {"path": previous})
+    connection.execute(SchemaVersion.__table__.insert().values(version=10))
+
+
 def _upgrade_to_9(connection):
     """Add the request basis, the statement's device and the hourly quota.
 
@@ -323,6 +345,9 @@ def migrate(engine):
         if version == 8:
             _upgrade_to_9(connection)
             version = 9
+        if version == 9:
+            _upgrade_to_10(connection)
+            version = 10
         if version != CURRENT_SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported schema version {version}; expected {CURRENT_SCHEMA_VERSION}")
 
