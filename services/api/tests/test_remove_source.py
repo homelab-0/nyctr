@@ -144,7 +144,8 @@ def test_removal_takes_only_this_sources_data_and_keeps_history(world):
         record = db.scalar(select(Audit).where(Audit.action == "integration.removed"))
         assert record.target_id == "unifi" and record.actor_id is not None
         assert record.details == {"name": "UniFi", "provider": "unifi_network", "removed": {
-            "devices": 1, "networks": 1, "rules": 1, "other_items": 0, "lookups": 0, "assignments": 1, "links": 1}}
+            "devices": 1, "networks": 1, "rules": 1, "other_items": 0, "lookups": 0, "assignments": 1, "links": 1},
+            "credential": "server", "key_action": "kept", "field": "api_key"}
     # A member who had the laptop sees it gone, with no error.
     assert member.get("/api/devices").status_code == 200 and member.get("/api/devices").json() == []
     assert member.get("/api/blocks").json()["rows"] == []

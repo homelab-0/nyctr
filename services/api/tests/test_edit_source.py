@@ -143,7 +143,8 @@ def test_edit_is_audited_by_field_name_without_address_or_secret_name(source):
         admin = db.scalar(select(User).where(User.email == "owner@example.net"))
         assert (record.actor_id, record.target_id) == (admin.id, id_)
         assert record.details == {"provider": "pihole", "retest": True,
-                                  "fields": ["name", "config.base_url", "secret_ref"]}
+                                  "fields": ["name", "config.base_url", "secret_ref"],
+                                  "credential": "server", "key_action": "kept", "field": "api_key"}
     listed = next(item for item in client.get("/api/audit").json() if item["action"] == "integration.updated")
     for value in ("example.net", "NYCTR_CONNECTOR_SECRET", "Kitchen", KEY):
         assert value not in str(listed)
