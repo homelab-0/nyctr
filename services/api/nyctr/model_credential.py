@@ -243,10 +243,12 @@ def accept(db: Session, plan: Plan, *, current, address: str) -> None:
 
 
 def write(db: Session, settings, plan: Plan, address: str, actor: str) -> None:
-    """Save or remove the key. Keeping one does not open it."""
+    """Save or remove the key. Keeping one does not open it, and a locked store blocks removal."""
     if plan.action == "kept":
         return
     if plan.action == "removed":
+        if key_status(db, settings, address) == LOCKED:
+            raise Locked()
         drop(db, settings, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD)
         return
     put(db, settings, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD, binding=binding_for(address),
