@@ -10,11 +10,10 @@ Two limits keep a signed-in administrator from sending a key somewhere else:
 
 - The key is a server secret named `NYCTR_MODEL_SECRET_*`, the key set on the
   server, or a key typed in the console. A typed key is stored encrypted, bound
-  to the endpoint, and never returned. It is not sent, and no other key is sent
-  in its place. A source's secret name is a different pattern, so neither can
-  be pointed at the other. `NYCTR_AI_API_KEY` is sent only to
-  `NYCTR_AI_BASE_URL`, and only when the connection says to use that key. A
-  locked store turns a typed key off and does not use another key.
+  to the endpoint, and never returned. A source's secret name is a different
+  pattern, so neither can be pointed at the other. `NYCTR_AI_API_KEY` is sent
+  only to `NYCTR_AI_BASE_URL`, and only when the connection says to use that
+  key. A locked store turns a typed key off and does not use another key.
 - The endpoint must be on a server the operator named, by scheme, host and
   port: an entry of `NYCTR_MODEL_HOSTS`, or the server's own
   `NYCTR_AI_BASE_URL`. A bare name in the list means HTTPS on port 443 only;
@@ -35,8 +34,8 @@ The key is this installation's own, made at start-up and kept in the settings
 table. A call only reads it. Without a key a digest could be matched against
 guessed ids, so a call that cannot read one sends no session at all: a
 database error, an empty key or a key that is not 32 bytes never fails the
-call and never sends an unkeyed digest. It is not the model's key, and it is
-never sent or shown. It is read in a database
+call and never sends an unkeyed digest. It is not the model's key, which every
+endpoint receives, and it is never sent or shown. It is read in a database
 session of its own, so asking the model never saves or discards work the
 caller has not saved.
 """
@@ -52,7 +51,7 @@ import os
 import re
 import secrets
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from urllib.parse import urlsplit
 
@@ -66,7 +65,7 @@ from sqlalchemy.orm import Session
 from . import __version__, model_credential
 from .config import Settings
 from .models import Setting, utcnow
-from .secret_store import LOCKED, UNUSABLE, Locked
+from .secret_store import LOCKED, UNUSABLE, Locked, Unusable
 
 KEY = "model_connection"
 SECRET_REF = re.compile(r"NYCTR_MODEL_SECRET_[A-Z0-9_]{1,100}")
@@ -87,7 +86,6 @@ UNREADABLE = ("The saved model setting cannot be read by this version of Nyctr, 
               "Save it again under Setup, This installation.")
 SHAPE = ("Send only the endpoint, the model, the name of the secret, the trace style and the time limit, "
          "each in the form the Model card sends.")
-NOT_SENT = "A key saved here is not sent."
 # Tests put a stand-in endpoint here. None is the network.
 transport: httpx.AsyncBaseTransport | None = None
 # The trace id of the call just made, for the caller to store. None when tracing is off or the call
@@ -376,7 +374,7 @@ def problem(connection: InForce, settings: Settings, db: Session | None = None) 
         return str(refusal)
     if db is None or _choice(db, settings, connection) != "stored":
         return None
-    return model_credential.key_status(db, settings, connection.endpoint) or NOT_SENT
+    return model_credential.key_status(db, settings, connection.endpoint)
 
 
 def describe(db: Session, settings: Settings) -> dict:
@@ -494,6 +492,41 @@ def trace(purpose: str, subject: tuple[str, str] | None, style: str, mode: str, 
     return headers, fields
 
 
+def _open_choice(db: Session, settings: Settings, current: InForce) -> str | None:
+    """The key this connection sends, after the host check. A typed key never falls back to another."""
+    kind = _choice(db, settings, current)
+    if kind == "stored":
+        try:
+            return model_credential.open_key(db, settings, current.endpoint)
+        except Locked:
+            raise Refused(LOCKED) from None
+        except Unusable:
+            raise Refused(UNUSABLE) from None
+    if kind == "none":
+        return None
+    if kind == "reference":
+        return os.environ.get(current.secret_ref) or None
+    return _key(current, settings)
+
+
+def _fresh(db: Session, settings: Settings, given: InForce) -> tuple[InForce, str | None]:
+    """Read the console connection again and the key it uses now. The session closes before return.
+
+    The caller's time limit is kept when it is shorter than the saved one, so a judgement
+    that has already narrowed the wait is not lengthened. The caller's session is not used.
+    """
+    with Session(db.get_bind()) as own:
+        current = in_force(own, settings)
+        if not current.connected:
+            raise Refused(current.unusable or "No model is connected.")
+        if current.source == "console":
+            check(current, settings)
+        key = _open_choice(own, settings, current)
+        limit = min(float(current.timeout_seconds), float(given.timeout_seconds))
+        current = replace(current, timeout_seconds=limit)
+    return current, key
+
+
 async def call(purpose: str, subject: tuple[str, str] | None, connection: InForce, settings: Settings, *,
                system: str, user: str, prompt_version: str = "1", max_tokens: int = 700,
                db: Session | None = None) -> str:
@@ -503,27 +536,27 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
     is not made here. The caller's session is only passed on: nothing here commits it
     or rolls it back. `current_trace` is set to this call's trace id, or to none.
 
+    A console connection is read again, and its key is opened, in a session that is
+    closed before anything is sent. The key is placed only on the request. A call that
+    has already built that request keeps the key it read. The server's own settings are
+    not read again: a deployment call uses the connection it was given.
+
     Raises Refused, before anything is sent, when the connection may not be
     used. Raises ModelError when no usable answer came back: `refused` (with
     the status, a redirect included, which is never followed), `not_reachable`,
     `wrong_shape` or `too_slow`. Neither repeats the endpoint's text or the key.
     """
     current_trace.set(None)
-    if not connection.connected:
-        raise Refused(connection.unusable or "No model is connected.")
-    if connection.source == "console":
-        check(connection, settings)
     if db is not None and connection.source == "console":
-        with Session(db.get_bind()) as own:
-            kind = _choice(own, settings, connection)
-            if kind == "stored":
-                status = model_credential.key_status(own, settings, connection.endpoint)
-                raise Refused(status or NOT_SENT)
-        key = None if kind == "none" else _key(connection, settings)
+        connection, key = _fresh(db, settings, connection)
     else:
-        # Without the database a blank name could be a typed key, no key, or the server's key.
-        if connection.source == "console" and not connection.secret_ref:
-            raise Refused(UNUSABLE)
+        if not connection.connected:
+            raise Refused(connection.unusable or "No model is connected.")
+        if connection.source == "console":
+            check(connection, settings)
+            # Without the database a blank name could be a typed key, no key, or the server's key.
+            if not connection.secret_ref:
+                raise Refused(UNUSABLE)
         key = _key(connection, settings)
     if key and ("\r" in key or "\n" in key):
         raise Refused("The model's key holds a line break, so it cannot be sent.")

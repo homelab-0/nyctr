@@ -1,6 +1,8 @@
 """A typed model key: who may save it, where it may go, and what is never returned."""
 
 import json
+import logging
+import threading
 from pathlib import Path
 
 import httpx
@@ -19,8 +21,10 @@ from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
 
 CANARY = "CANARY-model-key-9f3e2b"
 ROTATED = "CANARY-model-key-rotated-1"
+ASKED = "CANARY-model-key-ask-2"
 SERVER = "fabricated-server-key-77ab"
 REFERENCE = "fabricated-reference-key-55cd"
+LONG = "CANARY-long-" + ("k" * (4096 - len("CANARY-long-")))
 ASK = {"question": "What is open?"}
 ENGINES = ["sqlite", pytest.param("postgresql", marks=pytest.mark.postgres)]
 pytestmark = pytest.mark.parametrize("engine_kind", ENGINES)
@@ -32,13 +36,18 @@ def answer(text="ready"):
 
 
 class StandIn:
-    """A stand-in endpoint. It records what would have been sent and answers without a network call."""
+    """A stand-in endpoint. `gate` holds the next call until the test releases it."""
 
     def __init__(self):
-        self.requests = []
+        self.requests, self.gate = [], None
 
     async def __call__(self, request):
         self.requests.append(request)
+        gate, self.gate = self.gate, None
+        if gate is not None:
+            started, release = gate
+            started.set()
+            assert release.wait(30)
         return answer()
 
 
@@ -104,6 +113,15 @@ def legacy(secret_ref="NYCTR_MODEL_SECRET_MAIN", **overrides):
             "trace": "off", "timeout_seconds": 30}
     body.update(overrides)
     return body
+
+
+def replace_directly(app, key):
+    """Save a new key on its own session, the way a request that is not this one would."""
+    with app.state.session_factory() as db:
+        settings = app.state.settings
+        revision = model.describe(db, settings)["credential"]["revision"]
+        model.save(db, settings, typed(key, revision=revision), "race-saver")
+        db.commit()
 
 
 def test_a_member_a_portal_session_a_missing_token_a_demo_and_a_wrong_origin_cannot_write_the_key(
@@ -173,7 +191,7 @@ def test_a_stale_or_missing_revision_writes_nothing(tmp_path, request, engine_ki
 
 def test_a_typed_key_is_replaced_kept_and_removed_and_an_old_body_cannot_wipe_it(
         tmp_path, request, engine_kind, endpoint):
-    """The choice is stored, reference, none or the server's own key. A saved key is not sent."""
+    """The choice is stored, reference, none or the server's own key. A path change cannot keep the old key."""
     app = installation(tmp_path, request, engine_kind)
     with TestClient(app) as client:
         headers = live_signin(client)
@@ -194,13 +212,11 @@ def test_a_typed_key_is_replaced_kept_and_removed_and_an_old_body_cannot_wipe_it
         shown = stored.json()
         revision = shown["credential"]["revision"]
         assert shown["key"] == "stored" and shown["credential"]["saved"] is True and shown["credential"]["saved_by"]
-        assert shown["problem"] == model.NOT_SENT and shown["credential"]["problem"] is None and CANARY not in stored.text
+        assert shown["credential"]["problem"] is None and CANARY not in stored.text
         assert set(shown["credential"]) == {"source", "saved", "saved_at", "saved_by", "revision", "problem"}
         assert "credential" in saved_setting(app) and CANARY not in json.dumps(saved_setting(app))
-        with app.state.session_factory() as db:
-            record = db.scalars(select(Audit).where(Audit.action == "model.changed")).all()[-1]
-        assert record.details["credential"] == "stored" and record.details["key_action"] == "replaced"
-        assert record.details["field"] == "api_key" and CANARY not in json.dumps(record.details)
+        client.post("/api/model/test", headers=headers)
+        assert endpoint.requests[-1].headers["authorization"] == f"Bearer {CANARY}"
         kept = client.put("/api/model", headers=headers, json=typed(action="keep", revision=revision, model="renamed",
                                                                     endpoint="https://llm.example/v1/"))
         assert kept.status_code == 200 and kept.json()["model"] == "renamed"
@@ -228,11 +244,9 @@ def test_a_typed_key_is_replaced_kept_and_removed_and_an_old_body_cannot_wipe_it
         recovered = client.put("/api/model", headers=headers, json=typed(
             ROTATED, revision=revision, endpoint="https://llm.example/v1/moved"))
         assert recovered.status_code == 200 and recovered.json()["credential"]["revision"] != revision
-        sent = len(endpoint.requests)
-        held = client.post("/api/model/test", headers=headers)
-        assert held.status_code == 409 and model.NOT_SENT in held.json()["detail"]
-        assert ROTATED not in held.text and SERVER not in held.text and REFERENCE not in held.text
-        assert len(endpoint.requests) == sent
+        client.post("/api/model/test", headers=headers)
+        assert endpoint.requests[-1].headers["authorization"] == f"Bearer {ROTATED}"
+        assert str(endpoint.requests[-1].url) == "https://llm.example/v1/moved/chat/completions"
         current = recovered.json()["credential"]["revision"]
         wiped = client.put("/api/model", headers=headers, json=legacy())
         assert wiped.status_code == 422 and wiped.json()["detail"] == RELOAD
@@ -252,18 +266,106 @@ def test_a_typed_key_is_replaced_kept_and_removed_and_an_old_body_cannot_wipe_it
         assert endpoint.requests[-1].headers["authorization"] == f"Bearer {SERVER}"
 
 
-def test_a_saved_key_sends_nothing_and_no_other_key_is_used(tmp_path, request, engine_kind, endpoint):
-    """With a stored key saved, Test and Ask send nothing and do not use the server key or a named secret."""
+def test_the_key_reaches_only_an_allowed_host_and_only_in_the_provider_header(
+        tmp_path, request, engine_kind, endpoint):
+    """The host list is checked again before the key is opened. Another host gets nothing."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        # This host is allowed only by the operator's list, so taking it off the list stops the call.
+        # The server's own address stays allowed either way, and is not the one under test.
+        assert client.put("/api/model", headers=headers, json=typed(
+            CANARY, endpoint="https://proxy.internal.example/v1")).status_code == 200
+        assert client.post("/api/model/test", headers=headers).json()["outcome"] == "reachable"
+        sent = endpoint.requests[-1]
+        assert sent.url.host == "proxy.internal.example"
+        assert sent.headers["authorization"] == f"Bearer {CANARY}"
+        assert CANARY not in sent.content.decode()
+        assert [name for name, value in sent.headers.items() if CANARY in value] == ["authorization"]
+        app.state.settings.model_hosts = "llm.example"
+        refused = client.post("/api/model/test", headers=headers)
+        assert refused.status_code == 409 and CANARY not in refused.text
+        assert len(endpoint.requests) == 1
+        app.state.settings.model_hosts = "llm.example, proxy.internal.example"
+        moved = client.put("/api/model", headers=headers, json=typed(
+            ROTATED, revision=client.get("/api/model").json()["credential"]["revision"],
+            endpoint="https://llm.example/v1"))
+        assert moved.status_code == 200
+        client.post("/api/model/test", headers=headers)
+        assert endpoint.requests[-1].url.host == "llm.example"
+        assert endpoint.requests[-1].headers["authorization"] == f"Bearer {ROTATED}"
+        assert all(CANARY not in item.headers.get("authorization", "") or item is sent
+                   for item in endpoint.requests)
+
+
+def test_a_save_before_the_key_is_read_is_the_key_that_is_sent(
+        tmp_path, request, engine_kind, endpoint, monkeypatch):
+    """A call that has not opened the key yet sends the key saved while it waited."""
+    app = installation(tmp_path, request, engine_kind)
+    real = model._fresh
+
+    def waiting(db, settings, given):
+        try:
+            started.set()
+            assert release.wait(30)
+            return real(db, settings, given)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(model, "_fresh", waiting)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert client.put("/api/model", headers=headers, json=typed(CANARY)).status_code == 200
+        for path, payload, key in (("/api/model/test", None, ROTATED), ("/api/assistant/ask", ASK, ASKED)):
+            started, release, errors = threading.Event(), threading.Event(), []
+
+            def saver(key=key, started=started, release=release, errors=errors):
+                try:
+                    assert started.wait(30)
+                    replace_directly(app, key)
+                except Exception as error:  # shown after the request returns, so the call cannot hang
+                    errors.append(error)
+                finally:
+                    release.set()
+
+            worker = threading.Thread(target=saver)
+            worker.start()
+            result = client.post(path, headers=headers, json=payload)
+            worker.join(60)
+            assert not worker.is_alive() and errors == []
+            assert result.status_code == 200, result.text
+            assert endpoint.requests[-1].headers["authorization"] == f"Bearer {key}"
+
+
+def test_a_call_already_sent_keeps_the_key_it_read_and_the_next_call_reads_again(
+        tmp_path, request, engine_kind, endpoint):
+    """Saving while the request is in flight does not change that request. The next call reads the new key."""
     app = installation(tmp_path, request, engine_kind)
     with TestClient(app) as client:
         headers = live_signin(client)
         assert client.put("/api/model", headers=headers, json=typed(CANARY)).status_code == 200
-        sent = len(endpoint.requests)
-        for path, payload in (("/api/model/test", None), ("/api/assistant/ask", ASK)):
-            refused = client.post(path, headers=headers, json=payload)
-            assert refused.status_code == 409 and model.NOT_SENT in refused.json()["detail"]
-            assert CANARY not in refused.text and SERVER not in refused.text and REFERENCE not in refused.text
-        assert len(endpoint.requests) == sent
+        for path, payload, old, new in (("/api/model/test", None, CANARY, ROTATED),
+                                        ("/api/assistant/ask", ASK, ROTATED, ASKED)):
+            started, release, errors = threading.Event(), threading.Event(), []
+            endpoint.gate = (started, release)
+
+            def saver(new=new, started=started, release=release, errors=errors):
+                try:
+                    assert started.wait(30)
+                    replace_directly(app, new)
+                except Exception as error:
+                    errors.append(error)
+                finally:
+                    release.set()
+
+            worker = threading.Thread(target=saver)
+            worker.start()
+            result = client.post(path, headers=headers, json=payload)
+            worker.join(60)
+            assert not worker.is_alive() and errors == [] and result.status_code == 200
+            assert endpoint.requests[-1].headers["authorization"] == f"Bearer {old}"
+        assert client.post("/api/model/test", headers=headers).status_code == 200
+        assert endpoint.requests[-1].headers["authorization"] == f"Bearer {ASKED}"
 
 
 def test_a_locked_store_turns_the_typed_key_off_and_does_not_fall_back(
@@ -297,8 +399,13 @@ def test_a_locked_store_turns_the_typed_key_off_and_does_not_fall_back(
         key_file.write_bytes(original)
 
 
-def test_a_value_that_is_not_a_key_is_refused(tmp_path, request, engine_kind, endpoint):
-    """A space, a mask and a secret name are not saved, and the saved key stays."""
+def test_the_canary_is_absent_from_responses_audit_activity_logs_and_the_evidence_pack(
+        tmp_path, request, engine_kind, endpoint, caplog):
+    """The key is on the allowed request only. Refusals, records and the evidence pack do not carry it.
+
+    A secret name that is only spaces is refused before any key is stored.
+    """
+    caplog.set_level(logging.DEBUG)
     app = installation(tmp_path, request, engine_kind)
     with TestClient(app) as client:
         headers = live_signin(client)
@@ -306,9 +413,63 @@ def test_a_value_that_is_not_a_key_is_refused(tmp_path, request, engine_kind, en
         blank = typed(action="keep", credential="reference", secret_ref="   ")
         assert client.put("/api/model", headers=headers, json=blank).status_code == 422
         assert "credential" not in saved_setting(app)
-        saved = client.put("/api/model", headers=headers, json=typed(CANARY))
-        revision, token = saved.json()["credential"]["revision"], saved_secret(app)["token"]
-        for key in (" " + CANARY, "*" * 8, "NYCTR_MODEL_SECRET_MAIN"):
-            refused = client.put("/api/model", headers=headers, json=typed(key, revision=revision))
-            assert refused.status_code == 422 and CANARY not in refused.text and saved_secret(app)["token"] == token
-        assert endpoint.requests == []
+        long_key = LONG
+        assert len(long_key) == 4096
+        too_long = "CANARY-long-" + ("k" * (4097 - len("CANARY-long-")))
+        saved = client.put("/api/model", headers=headers, json=typed(long_key))
+        assert saved.status_code == 200 and "CANARY-long-" not in saved.text
+        assert client.post("/api/model/test", headers=headers).json()["outcome"] == "reachable"
+        sent = endpoint.requests[-1]
+        assert sent.headers["authorization"] == f"Bearer {long_key}"
+        assert "CANARY-long-" not in sent.content.decode() and sent.url.host == "llm.example"
+        replaced = client.put("/api/model", headers=headers,
+                              json=typed(CANARY, revision=saved.json()["credential"]["revision"]))
+        assert replaced.status_code == 200 and CANARY not in replaced.text
+        asked = client.post("/api/assistant/ask", headers=headers, json=ASK)
+        assert asked.status_code == 200 and CANARY not in asked.text
+        assert CANARY not in endpoint.requests[-1].content.decode()
+        pages = "".join(client.get(path).text for path in (
+            "/api/model", "/api/audit", "/api/attention", "/api/assistant", "/api/secrets/status"))
+        with app.state.session_factory() as db:
+            record = db.scalars(select(Audit).where(Audit.action == "model.changed")).all()
+            stored = json.dumps(db.get(Setting, model.KEY).value)
+            row = saved_secret(app)
+        recorded = json.dumps([item.details for item in record])
+        assert record[-1].details["credential"] == "stored" and record[-1].details["key_action"] == "replaced"
+        assert record[-1].details["field"] == "api_key"
+        assert CANARY not in pages + recorded + stored + caplog.text
+        assert CANARY not in row["token"] and CANARY not in row["binding"] and "CANARY-long-" not in row["token"]
+        revision = row["revision"]
+        bodies = [
+            typed(" " + CANARY, revision=revision),
+            typed(CANARY + " ", revision=revision),
+            typed("*" * 12, revision=revision),
+            typed("••••", revision=revision),
+            typed("[stored]", revision=revision),
+            typed("NYCTR_MODEL_SECRET_MAIN", revision=revision),
+            typed(CANARY, revision=revision, model=CANARY),
+            typed(CANARY, action="keep", revision=revision),
+            {**typed(revision=revision), "api_key": None},
+            typed(too_long, revision=revision),
+        ]
+        for body in bodies:
+            refused = client.put("/api/model", headers=headers, json=body)
+            assert refused.status_code == 422 and CANARY not in refused.text and "CANARY-long-" not in refused.text
+            assert saved_secret(app)["token"] == row["token"]
+        raw = json.dumps(typed(CANARY, revision=revision))
+        # A repeated key is not a value the parser can choose between.
+        duplicate = raw[:-1] + ', "api_key": "' + CANARY + '"}'
+        refused = client.put("/api/model", headers={**headers, "content-type": "application/json"}, content=duplicate)
+        assert refused.status_code == 422 and refused.json()["detail"] == f"Not saved. {model.SHAPE}"
+        assert CANARY not in refused.text
+        nested = CANARY
+        for _level in range(12):
+            nested = {"down": nested}
+        deep = typed("short-fabricated-key", revision=revision)
+        deep["down"] = nested
+        refused = client.put("/api/model", headers=headers, json=deep)
+        assert refused.status_code == 422 and CANARY not in refused.text
+        stale = client.put("/api/model", headers=headers, json=typed(CANARY, revision="b" * 32))
+        assert stale.status_code == 409 and CANARY not in stale.text
+        assert saved_secret(app)["revision"] == revision
+        assert endpoint.requests[-1].headers["authorization"] == f"Bearer {CANARY}"
