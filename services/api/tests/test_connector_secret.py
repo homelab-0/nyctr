@@ -140,10 +140,25 @@ def _text(node):
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
+def _imports_config_settings(node):
+    """True for `from nyctr.config import Settings`, including `from .config` inside the package."""
+    return isinstance(node, ast.ImportFrom) and (
+        node.module == "nyctr.config" or (node.level >= 1 and node.module == "config")
+    )
+
+
+def _imports_config_module(node):
+    """True for `from nyctr import config` and `from . import config`."""
+    if not isinstance(node, ast.ImportFrom):
+        return False
+    return node.module == "nyctr" or (node.level >= 1 and node.module is None)
+
+
 def _reads_environment(source):
     """True when source reads the process environment, including through an alias."""
     tree = ast.parse(source)
     modules, importlib_names, importer_names = set(), set(), set()
+    settings_names, config_modules = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -152,6 +167,8 @@ def _reads_environment(source):
                     modules.add(bound)
                 elif alias.name == "importlib":
                     importlib_names.add(bound)
+                elif alias.name == "nyctr.config":
+                    config_modules.add(bound)
         elif isinstance(node, ast.ImportFrom) and node.module == "os":
             if any(alias.name == "*" for alias in node.names):
                 return True
@@ -162,6 +179,14 @@ def _reads_environment(source):
             for alias in node.names:
                 if alias.name == "import_module":
                     importer_names.add(alias.asname or alias.name)
+        elif _imports_config_settings(node):
+            for alias in node.names:
+                if alias.name == "Settings":
+                    settings_names.add(alias.asname or alias.name)
+        elif _imports_config_module(node):
+            for alias in node.names:
+                if alias.name == "config":
+                    config_modules.add(alias.asname or alias.name)
 
     def os_module(node):
         if isinstance(node, ast.Name) and node.id in modules:
@@ -174,6 +199,7 @@ def _reads_environment(source):
         return isinstance(func, ast.Attribute) and func.attr == "import_module" and isinstance(func.value, ast.Name) \
             and func.value.id in importlib_names
 
+    assignments = []
     for node in ast.walk(tree):
         targets, value = [], None
         if isinstance(node, ast.Assign):
@@ -181,8 +207,27 @@ def _reads_environment(source):
             value = node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             targets, value = [node.target], node.value
-        if value is not None and (os_module(value) or (isinstance(value, ast.Name) and value.id in modules)):
-            modules.update(item.id for item in targets)
+        if targets and value is not None:
+            assignments.append((targets, value))
+    # ast.walk is breadth-first, so a copy can be visited before the name it copies.
+    changed = True
+    while changed:
+        changed = False
+        for targets, value in assignments:
+            groups = []
+            if os_module(value) or (isinstance(value, ast.Name) and value.id in modules):
+                groups.append(modules)
+            if isinstance(value, ast.Name) and value.id in settings_names:
+                groups.append(settings_names)
+            if isinstance(value, ast.Name) and value.id in config_modules:
+                groups.append(config_modules)
+            for group in groups:
+                for item in targets:
+                    if item.id not in group:
+                        group.add(item.id)
+                        changed = True
+
+    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in _ENV_ATTRS and os_module(node.value):
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" \
@@ -190,8 +235,11 @@ def _reads_environment(source):
             return True
         if isinstance(node, ast.keyword) and node.arg == "env_prefix":
             return True
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Settings" \
-                and not node.args and not node.keywords:
+        # A field passed to Settings does not stop the other fields loading from the environment.
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in settings_names:
+            return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Settings" \
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in config_modules:
             return True
     return False
 
@@ -215,11 +263,18 @@ def test_environment_reads_stay_on_the_named_list():
         'from importlib import import_module as load\nload("os").environb["NYCTR_CONNECTOR_SECRET_X"]\n',
         'import os as o\ngetattr(o, "environ")\n',
         'mod = __import__("os")\nmod.getenvb("NYCTR_MODEL_SECRET_X")\n',
+        'import os\n\ndef read(flag):\n    if flag:\n        b = os\n    c = b\n    return c.getenv("NYCTR_X")\n',
+        'import os\nc = b\nb = os\nc.getenv("NYCTR_X")\n',
+        'from nyctr.config import Settings\nSettings(mode="demo")\n',
+        'from .config import Settings\nSettings()\n',
+        'from nyctr.config import Settings as S\nApp = S\nApp(mode="demo")\n',
+        'import nyctr.config as cfg\ncfg.Settings(mode="demo")\n',
     )
     assert all(_reads_environment(source) for source in aliases)
     ordinary = (
         "import os\nos.open('/tmp/fabricated')\n",
         "import os as o\no.path.join('a', 'b')\n",
         "from os.path import join\njoin('a', 'b')\n",
+        'def Settings(mode):\n    return mode\nSettings(mode="demo")\n',
     )
     assert not any(_reads_environment(source) for source in ordinary)
