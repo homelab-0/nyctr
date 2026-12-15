@@ -113,7 +113,9 @@ def start(db: Session, settings: Settings) -> secret_key.Decision:
     path = key_path(settings)
     count, check, opened = _facts(db, path)
     decision = _live(settings, count, check, opened)
-    if decision.state != "ready" or check != "none" or not decision.location:
+    # A key this start created, with nothing saved, replaces the stored check token.
+    fresh = decision.attention == secret_key.MADE and count == 0
+    if decision.state != "ready" or not decision.location or (check != "none" and not fresh):
         return decision
     try:
         token = secret_key.seal(CHECK_PLAIN, decision.location).decode()

@@ -102,6 +102,7 @@ def test_a_wrong_missing_or_tampered_key_stays_locked_and_is_not_replaced(tmp_pa
         _save(db, settings)
         db.commit()
         saved = db.scalar(select(Secret)).token
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
     damaged = bytearray(original)
     damaged[10] ^= 1
     path.write_bytes(bytes(damaged))
@@ -119,6 +120,7 @@ def test_a_wrong_missing_or_tampered_key_stays_locked_and_is_not_replaced(tmp_pa
     with factory() as db:
         missing = secret_store.start(db, settings)
         assert missing.state == "locked" and missing.message == secret_key.MISSING_KEY
+        assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
         with pytest.raises(secret_store.Locked):
             secret_store.drop(db, settings, owner_kind="integration", owner_id="office", field="api_key")
         db.rollback()
@@ -140,6 +142,34 @@ def test_a_wrong_missing_or_tampered_key_stays_locked_and_is_not_replaced(tmp_pa
         monkeypatch.setattr(secret_key, "_sync_published", lambda _path: False)
         assert secret_store.start(db, settings).message == secret_key.UNSYNCED
         assert _open(db, settings) == CANARY
+
+
+def test_a_missing_key_with_nothing_saved_replaces_the_check_token(tmp_path):
+    settings, data, factory, decision = _ready(tmp_path)
+    path = data / "keys" / "secrets.key"
+    original = path.read_bytes()
+    with factory() as db:
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert secret_key.unseal(stale.encode(), decision.location) == secret_store.CHECK_PLAIN
+        assert list(db.scalars(select(Secret))) == []
+    path.unlink()
+    with factory() as db:
+        created = secret_store.start(db, settings)
+        db.commit()
+        assert created.state == "ready" and created.attention == secret_key.MADE
+        assert path.is_file() and path.read_bytes() != original
+        fresh = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert fresh != stale
+        assert secret_key.unseal(fresh.encode(), created.location) == secret_store.CHECK_PLAIN
+    with factory() as db:
+        restarted = secret_store.start(db, settings)
+        reported = secret_store.report(db, settings)
+        assert restarted.state == reported["state"] == "ready"
+        assert restarted.attention == "" and reported["attention"] == ""
+        _save(db, settings)
+        assert _open(db, settings) == CANARY
+
+
 def _race(settings, factory):
     ready, problems = threading.Event(), []
     def run(first):
