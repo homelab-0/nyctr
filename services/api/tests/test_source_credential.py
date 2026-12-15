@@ -348,3 +348,71 @@ def test_the_canary_stays_out_of_responses_audit_attention_logs_and_the_evidence
         assert token != CANARY and CANARY not in token
         for surface in surfaces:
             assert CANARY not in surface
+
+
+@BOTH
+def test_a_key_replaced_before_the_lease_is_never_sent(tmp_path, request, kind, monkeypatch):
+    """A replace that commits after the key was read, and before the lease, sends nothing."""
+    app, _data = _app(tmp_path, request, kind)
+    import nyctr.collection as collection
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = _create(client, headers).json()
+        with app.state.session_factory() as db:
+            row = db.get(Integration, saved["id"])
+            row.status, row.last_sync = "connected", utcnow()
+            db.commit()
+        used = []
+        real = collection.release_abandoned
+
+        def edit_then_release(db, **kwargs):
+            replaced = client.put(f"/api/integrations/{saved['id']}", headers=headers, json=_replace(
+                headers, saved["credential"]["revision"]))
+            assert replaced.status_code == 200, replaced.text
+            assert replaced.json()["status"] == "configured"
+            return real(db, **kwargs)
+
+        async def collect(provider, integration_id, config, api_key, **_kwargs):
+            used.append(api_key)
+            return Snapshot()
+
+        monkeypatch.setattr(collection, "release_abandoned", edit_then_release)
+        monkeypatch.setattr("nyctr.integrations.collect", collect)
+        snapshot, error = asyncio.run(collect_integration(
+            app.state.session_factory, app.state.settings, saved["id"], "person"))
+        with app.state.session_factory() as db:
+            status = db.get(Integration, saved["id"]).status
+        assert used == [] and snapshot is None and error == "replaced"
+        assert status == "configured"
+        kept = _secrets(app, saved["id"])
+        assert len(kept) == 1 and kept[0].revision != saved["credential"]["revision"]
+
+
+@BOTH
+def test_an_address_edit_before_the_lease_sends_nothing(tmp_path, request, kind, monkeypatch):
+    """An address saved after the key was opened, and before the lease, is not sent that key."""
+    app, _data = _app(tmp_path, request, kind)
+    import nyctr.collection as collection
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = _create(client, headers).json()
+        used, real = [], collection.release_abandoned
+
+        def edit_then_release(db, **kwargs):
+            edited = client.put(f"/api/integrations/{saved['id']}", headers=headers, json={
+                "name": "Office DNS", "config": {"profile_id": "def456"}, "secret_ref": "",
+                "credential": "stored", "key_action": "keep"})
+            assert edited.status_code == 200, edited.text
+            return real(db, **kwargs)
+
+        async def collect(provider, integration_id, config, api_key, **_kwargs):
+            used.append((config, api_key))
+            return Snapshot()
+
+        monkeypatch.setattr(collection, "release_abandoned", edit_then_release)
+        monkeypatch.setattr("nyctr.integrations.collect", collect)
+        snapshot, error = asyncio.run(collect_integration(
+            app.state.session_factory, app.state.settings, saved["id"], "person"))
+        assert used == [] and snapshot is None, (used, error)
