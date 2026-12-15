@@ -197,6 +197,31 @@ class AssignmentInput(InputModel):
         return value
 
 
+UNREADABLE_REQUEST = "That request could not be read."
+# Our own validators raise these and nothing else. A response shows one only when
+# every error is in this list, so a value from the request is never repeated.
+FIXED_VALIDATION = frozenset({
+    "A threat-feed block cannot be opened for longer than an advertising or tracker block",
+    "That block id is not valid.",
+    "Provide unique user identifiers",
+})
+
+
+def _validation_detail(exc: RequestValidationError) -> str:
+    """One fixed sentence when every error is ours. Otherwise the request stays unread."""
+    shown = []
+    for error in exc.errors():
+        cause = (error.get("ctx") or {}).get("error")
+        text = str(cause) if isinstance(cause, BaseException) else ""
+        if error.get("type") != "value_error" or text not in FIXED_VALIDATION:
+            return UNREADABLE_REQUEST
+        if text not in shown:
+            shown.append(text)
+    if len(shown) == 1:
+        return shown[0]
+    return UNREADABLE_REQUEST
+
+
 async def _until(delay: float, wake: asyncio.Event) -> None:
     """Wait out a claim's hold, or return sooner when a failed job asks for another pass."""
     try:
@@ -312,10 +337,12 @@ def create_app(settings: Settings | None = None):
     app.state.secret_attention = ""
     app.add_middleware(RequestBodyLimit, max_body_size=32768)
 
-    # Our own checks use this error too. A threat-feed block longer than an advertising block loses its sentence here. The page already stops that case.
+    # A request that fails to validate returns one sentence. Our own fixed checks
+    # are shown again. Anything that carries part of the request stays on the
+    # generic sentence, and the value itself is never returned.
     @app.exception_handler(RequestValidationError)
-    async def unreadable_request(_request: Request, _exc: RequestValidationError):
-        return JSONResponse({"detail": "That request could not be read."}, status_code=422)
+    async def unreadable_request(_request: Request, exc: RequestValidationError):
+        return JSONResponse({"detail": _validation_detail(exc)}, status_code=422)
 
     @app.middleware("http")
     async def security_headers(request, call_next):

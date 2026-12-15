@@ -30,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[1] / "nyctr"
 WORD = re.compile(r"\bSecret\b")
 SQL = re.compile(r"\b(?:from|into|update|join)\s+(?:\w+\.)?\"?secrets\"?(?!\w)", re.I)
 QUOTED = re.compile(r"""["']secrets["']""")
+
+
 def _ready(tmp_path, **extra):
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
@@ -49,15 +51,21 @@ def _ready(tmp_path, **extra):
         decision = secret_store.start(db, settings)
         db.commit()
     return settings, data, factory, decision
+
+
 def _save(db, settings, **extra):
     values = {"owner_kind": "integration", "owner_id": "office", "field": "api_key", "binding": BINDING,
               "value": CANARY, "actor": ACTOR}
     values.update(extra)
     return secret_store.put(db, settings, **values)
+
+
 def _open(db, settings, **extra):
     values = {"owner_kind": "integration", "owner_id": "office", "field": "api_key", "binding": BINDING}
     values.update(extra)
     return secret_store.open(db, settings, **values)
+
+
 def test_a_token_moved_to_another_owner_field_or_binding_does_not_open(tmp_path):
     settings, _data, factory, decision = _ready(tmp_path)
     assert decision.state == "ready" and decision.attention == secret_key.MADE
@@ -94,6 +102,8 @@ def test_a_token_moved_to_another_owner_field_or_binding_does_not_open(tmp_path)
         with pytest.raises(secret_store.Unusable) as error:
             _save(db, settings, value="has a space")
         assert CANARY not in str(error.value) and "has a space" not in str(error.value)
+
+
 def test_a_wrong_missing_or_tampered_key_stays_locked_and_is_not_replaced(tmp_path, monkeypatch):
     settings, data, factory, _decision = _ready(tmp_path)
     path = data / "keys" / "secrets.key"
@@ -195,6 +205,8 @@ def _race(settings, factory):
     assert problem.status_code == 409 and problem.detail == secret_store.CONFLICT and CANARY not in problem.detail
     with factory() as db:
         assert _open(db, settings) == CANARY
+
+
 @pytest.mark.parametrize("engine_kind", ["sqlite", pytest.param("postgresql", marks=pytest.mark.postgres)])
 def test_the_first_insert_that_loses_the_race_is_a_fixed_conflict(tmp_path, request, engine_kind):
     place = postgres_database(request) if engine_kind == "postgresql" else {}
@@ -203,6 +215,8 @@ def test_the_first_insert_that_loses_the_race_is_a_fixed_conflict(tmp_path, requ
     settings, _data, factory, decision = _ready(tmp_path, **place)
     assert decision.state == "ready"
     _race(settings, factory)
+
+
 @pytest.mark.parametrize("engine_kind", ["sqlite", pytest.param("postgresql", marks=pytest.mark.postgres)])
 def test_rolling_back_a_save_keeps_the_old_row_and_the_old_audit(tmp_path, request, engine_kind):
     place = postgres_database(request) if engine_kind == "postgresql" else {}
@@ -240,6 +254,8 @@ def test_saved_key_status_is_for_administrators_and_the_demo_reads_nothing(clien
     body = client.get("/api/secrets/status", headers=signin(client)).json()
     assert body == {"state": "demo", "message": secret_key.DEMO, "source": "", "location": "", "count": 0,
                     "attention": ""}
+
+
 def test_the_made_notice_belongs_to_the_process_that_wrote_the_key(tmp_path, monkeypatch):
     monkeypatch.setattr("nyctr.main.release_abandoned", lambda db, **_kwargs: db.rollback() or [])
     app = live_app(tmp_path)
@@ -255,6 +271,8 @@ def test_the_made_notice_belongs_to_the_process_that_wrote_the_key(tmp_path, mon
         headers = live_signin(again)
         second = again.get("/api/secrets/status", headers=headers).json()
         assert second["attention"] == "" and second["state"] == "ready" and second["count"] == 0
+
+
 def test_a_saved_key_never_appears_in_an_answer_the_audit_or_the_log(tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
     app = live_app(tmp_path)
@@ -277,6 +295,8 @@ def test_a_saved_key_never_appears_in_an_answer_the_audit_or_the_log(tmp_path, c
             seen = str(assistant.evidence_pack(db, app.state.settings)) + str(assistant.attention(db, app.state.settings))
             seen += str([item.details for item in db.scalars(select(Audit))])
             assert CANARY not in seen and CANARY not in caplog.text
+
+
 def test_only_the_store_reads_or_writes_the_secrets_table():
     word, quoted, sql, fernet = [], [], [], []
     for path in sorted(ROOT.rglob("*.py")):
@@ -295,9 +315,13 @@ def test_only_the_store_reads_or_writes_the_secrets_table():
     assert SQL.search("join schema.secrets") and not SQL.search('"/api/secrets/status"')
     store = (ROOT / "secret_store.py").read_text()
     assert "Fernet" not in store and "secret_key.seal" in store and "secret_key.unseal" in store
+
+
 def _damage(token):
     point = len(token) // 2
     return token[:point] + ("A" if token[point] != "A" else "B") + token[point + 1:]
+
+
 def test_one_damaged_row_does_not_lock_the_others(tmp_path):
     settings, _data, factory, _decision = _ready(tmp_path)
     with factory() as db:
@@ -446,6 +470,8 @@ def test_a_missing_check_token_is_written_the_next_time_nyctr_starts(tmp_path):
     with factory() as db:
         token = db.get(Setting, secret_store.CHECK_KEY).value["token"]
         assert secret_key.unseal(token.encode(), decision.location) == secret_store.CHECK_PLAIN and not (folder / "data" / "keys").exists()
+
+
 def test_a_portal_session_cannot_read_saved_key_status(tmp_path):
     app = live_app(tmp_path, public_url="http://console.test", portal_url="http://portal.test")
     with TestClient(app, base_url="http://console.test") as desk, TestClient(app, base_url="http://portal.test") as portal:
@@ -454,6 +480,8 @@ def test_a_portal_session_cannot_read_saved_key_status(tmp_path):
         headers = (live_signin(portal, LIVE_MEMBER), live_signin(portal))
         assert {portal.get("/api/secrets/status", headers=item).status_code for item in headers} == {403}
         assert desk.get("/api/secrets/status", headers=live_signin(desk)).status_code == 200
+
+
 def test_reading_a_saved_key_does_not_wait_on_the_directory_lock(tmp_path):
     settings, data, factory, _decision = _ready(tmp_path)
     with factory() as db:
@@ -469,3 +497,73 @@ def test_reading_a_saved_key_does_not_wait_on_the_directory_lock(tmp_path):
     finally:
         fcntl.flock(held, fcntl.LOCK_UN)
         os.close(held)
+
+
+def test_a_rolled_back_new_key_is_resealed_when_nothing_is_saved(tmp_path):
+    """A commit that fails after the key file is published must not leave zero rows locked."""
+    settings, data, factory, decision = _ready(tmp_path)
+    path = data / "keys" / "secrets.key"
+    with factory() as db:
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert secret_key.unseal(stale.encode(), decision.location) == secret_store.CHECK_PLAIN
+    path.unlink()
+    with factory() as db:
+        created = secret_store.start(db, settings)
+        assert created.state == "ready" and created.attention == secret_key.MADE
+        db.rollback()
+        stored = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert stored == stale
+        with pytest.raises(secret_key.KeyUnavailable):
+            secret_key.unseal(stored.encode(), str(path))
+    kept = path.read_bytes()
+    with factory() as db:
+        assert secret_store.report(db, settings)["state"] == "locked"
+        assert secret_store.report(db, settings)["message"] == secret_key.DIFFERENT_KEY
+        with pytest.raises(secret_store.Locked):
+            _save(db, settings)
+    with factory() as db:
+        again = secret_store.start(db, settings)
+        db.commit()
+        assert again.state == "ready" and again.attention == ""
+    with factory() as db:
+        fresh = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert fresh != stale and path.read_bytes() == kept
+        assert secret_key.unseal(fresh.encode(), again.location) == secret_store.CHECK_PLAIN
+        assert secret_store.report(db, settings)["state"] == "ready"
+        _save(db, settings)
+        assert _open(db, settings) == CANARY
+
+
+def test_a_different_key_stays_locked_while_a_row_is_saved(tmp_path):
+    settings, data, factory, _decision = _ready(tmp_path)
+    path = data / "keys" / "secrets.key"
+    with factory() as db:
+        _save(db, settings)
+        db.commit()
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+    ring(path, Fernet.generate_key())
+    written = path.read_bytes()
+    with factory() as db:
+        started = secret_store.start(db, settings)
+        assert started.state == "locked" and started.message == secret_key.DIFFERENT_KEY
+        assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
+        with pytest.raises(secret_store.Locked):
+            _open(db, settings)
+    assert path.read_bytes() == written
+
+
+def test_an_operator_file_never_replaces_a_mismatched_check_token(tmp_path):
+    operator = ring(tmp_path / "operator.key", Fernet.generate_key())
+    folder = tmp_path / "operator-data"
+    folder.mkdir()
+    settings, _data, factory, decision = _ready(folder, secret_key_file=str(operator))
+    assert decision.state == "ready" and decision.source == "server"
+    with factory() as db:
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert list(db.scalars(select(Secret))) == []
+    ring(operator, Fernet.generate_key())
+    with factory() as db:
+        started = secret_store.start(db, settings)
+        assert started.state == "locked" and started.message == secret_key.SERVER_UNREADABLE
+        assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
+        assert list(db.scalars(select(Secret))) == []

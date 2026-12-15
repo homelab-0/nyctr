@@ -114,20 +114,31 @@ def start(db: Session, settings: Settings) -> secret_key.Decision:
     count, check, opened = _facts(db, path)
     decision = _live(settings, count, check, opened)
     # A key this start created, with nothing saved, replaces the stored check token.
+    # So does a generated key whose token opens nothing when no row is saved: the file was
+    # published and the commit did not finish. An operator file never does, and a saved row never does.
     fresh = decision.attention == secret_key.MADE and count == 0
-    if decision.state != "ready" or not decision.location or (check != "none" and not fresh):
+    reseal = (decision.action == "reseal" and decision.source == "generated" and not settings.secret_key_file
+              and count == 0 and check == "mismatch" and bool(decision.location))
+    if reseal and db.scalar(select(Secret.id).limit(1)) is not None:
+        return secret_key.Decision(state="locked", message=secret_key.DIFFERENT_KEY, source=decision.source,
+                                   location=decision.location)
+    if not reseal and (decision.state != "ready" or not decision.location or (check != "none" and not fresh)):
         return decision
     try:
         token = secret_key.seal(CHECK_PLAIN, decision.location).decode()
     except secret_key.KeyUnavailable:
         return secret_key.Decision(state="locked", message=secret_key.UNSYNCED, source=decision.source,
                                    location=decision.location)
+    finished = decision
+    if reseal:
+        finished = secret_key.Decision(state="ready", message=decision.location, source="generated",
+                                       location=decision.location)
     current = db.get(Setting, CHECK_KEY)
     if current is not None:
         current.value = {"token": token}
         current.updated_by = "nyctr"
         current.updated_at = utcnow()
-        return decision
+        return finished
     # The insert has its own session, as the trace key does. A second start finds the row taken and
     # keeps that token when this key opens it. The caller's uncommitted work stays uncommitted.
     with Session(db.get_bind()) as own:
@@ -140,12 +151,12 @@ def start(db: Session, settings: Settings) -> secret_key.Decision:
             raw = winner.value.get("token") if winner is not None and isinstance(winner.value, dict) else None
             try:
                 if isinstance(raw, str) and secret_key.unseal(raw.encode(), decision.location) == CHECK_PLAIN:
-                    return decision
+                    return finished
             except secret_key.KeyUnavailable:
                 pass
             return secret_key.Decision(state="locked", message=secret_key.DIFFERENT_KEY, source=decision.source,
                                        location=decision.location)
-    return decision
+    return finished
 
 
 def report(db: Session, settings: Settings, attention: str = "") -> dict[str, str | int]:

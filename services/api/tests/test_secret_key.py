@@ -380,8 +380,12 @@ def test_decide_covers_each_startup_condition_without_touching_files(monkeypatch
         for check, open_secrets in (("matches", True), ("none", True)):
             ready = classified(generated_present=True, generated_usable=True, check=check, secrets_open=open_secrets)
             assert ready.state == "ready" and ready.message == GENERATED and ready.action == ""
-        assert classified(generated_present=True, generated_usable=True, check="mismatch").message == DIFFERENT
-        assert classified(generated_present=True, generated_usable=True, secrets_open=False).message == DIFFERENT
+        empty = classified(generated_present=True, generated_usable=True, check="mismatch")
+        assert empty.state == "locked" and empty.message == DIFFERENT and empty.action == "reseal"
+        kept = classified(generated_present=True, generated_usable=True, check="mismatch", secret_count=1)
+        assert kept.state == "locked" and kept.message == DIFFERENT and kept.action == ""
+        closed = classified(generated_present=True, generated_usable=True, secrets_open=False)
+        assert closed.message == DIFFERENT and closed.action == ""
         assert classified(generated_present=True, generated_usable=False).message == DAMAGED
         assert classified(generated_present=True, generated_usable=False, secret_count=4).message == UNREADABLE
         for count in (1, 3, -1):
@@ -460,6 +464,11 @@ def test_existing_generated_file_is_reread_and_never_replaced(tmp_path):
     for check, open_secrets in (("mismatch", True), ("matches", False)):
         locked = boot(data, secret_count=3, check=check, secrets_open=open_secrets)
         assert locked.state == "locked" and locked.message == DIFFERENT and path.read_bytes() == before
+    reseal = boot(data, check="mismatch", secrets_open=False)
+    assert reseal.state == "locked" and reseal.action == "reseal" and reseal.message == DIFFERENT
+    assert path.read_bytes() == before
+    held = boot(data, secret_count=1, check="mismatch", secrets_open=False)
+    assert held.action == "" and held.state == "locked" and path.read_bytes() == before
     path.chmod(0o644)
     loose = boot(data, secret_count=3)
     assert loose.state == "locked" and loose.message == UNREADABLE and path.read_bytes() == before

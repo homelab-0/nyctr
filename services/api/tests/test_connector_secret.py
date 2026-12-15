@@ -159,17 +159,52 @@ def _settings_names(tree):
     return names
 
 
+def _annotation_nodes(tree):
+    """Nodes that are only a type annotation, including a name written inside one."""
+    roots = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            roots.append(node.annotation)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            if not isinstance(node, ast.Lambda) and node.returns is not None:
+                roots.append(node.returns)
+            args = node.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                if arg.annotation is not None:
+                    roots.append(arg.annotation)
+            if args.vararg is not None and args.vararg.annotation is not None:
+                roots.append(args.vararg.annotation)
+            if args.kwarg is not None and args.kwarg.annotation is not None:
+                roots.append(args.kwarg.annotation)
+    found = set()
+    for root in roots:
+        for child in ast.walk(root):
+            found.add(id(child))
+    return found
+
+
 def _reads_environment(source):
-    """True when source names an environment read, an environment module, or Settings."""
+    """True when source names an environment read, an environment module, or Settings.
+
+    A Settings name used only as an annotation is not a read. A string that ends
+    in /environ is, because that file is the process environment.
+    """
     tree = ast.parse(source)
     settings = _settings_names(tree)
+    annotations = _annotation_nodes(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in _ENV_NAMES:
             return True
         if isinstance(node, ast.Attribute) and node.attr in _ENV_NAMES:
             return True
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in _ENV_NAMES | {"Settings"}:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+                node.value in _ENV_NAMES | {"Settings"} or node.value.endswith("/environ")):
             return True
+        if id(node) not in annotations:
+            if isinstance(node, ast.Name) and node.id == "Settings":
+                return True
+            if isinstance(node, ast.Attribute) and node.attr == "Settings":
+                return True
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.split(".", 1)[0] in _ENV_MODULES:
@@ -199,7 +234,11 @@ def _reads_environment(source):
 
 
 def test_environment_reads_stay_on_the_named_list():
-    """os.environ and getenv stay in the named modules, whatever they are called in the file."""
+    """os.environ and getenv stay in the named modules.
+
+    A name built while the program runs, or a read through another process, is
+    not seen; review catches those.
+    """
     found = sorted(
         path.relative_to(ROOT).as_posix()
         for path in ROOT.rglob("*.py")
@@ -236,6 +275,11 @@ def test_environment_reads_stay_on_the_named_list():
         'import nyctr.config as config\ngetattr(config, "Settings")()\n',
         'from pydantic_settings import BaseSettings\nclass Extra(BaseSettings):\n    pass\n',
         'import nt\nnt.environ\n',
+        'from .config import Settings\ndef build(make=Settings):\n    return make()\n',
+        'from . import config\nmake = config.Settings\nmake()\n',
+        'from .config import Settings\n[Settings][0]()\n',
+        'from .config import Settings\nimport functools\nfunctools.partial(Settings)()\n',
+        'open("/proc/self/environ", "rb").read()\n',
     )
     assert all(_reads_environment(source) for source in aliases)
     ordinary = (
@@ -243,5 +287,8 @@ def test_environment_reads_stay_on_the_named_list():
         "import os as o\no.path.join('a', 'b')\n",
         "from os.path import join\njoin('a', 'b')\n",
         "import os.path\nos.path.join('a', 'b')\n",
+        'from nyctr.config import Settings\ndef start(settings: Settings) -> None:\n    return None\n',
+        'from nyctr.config import Settings\nheld: Settings | None = None\n',
+        'open("/tmp/fabricated", "rb").read()\n',
     )
     assert not any(_reads_environment(source) for source in ordinary)
