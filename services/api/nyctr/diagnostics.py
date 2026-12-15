@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime
 from time import perf_counter
 from types import SimpleNamespace
@@ -21,8 +22,12 @@ from .integrations.core import (
     patience,
     utc_now,
 )
+from .secret_store import Locked, Unusable
 
 DIAGNOSTICS_TIMEOUT_SECONDS = 90
+# The route that owns the request sets this so the probe can open a saved key. Callers that pass
+# only a server secret name leave it unset.
+saved_key = ContextVar("nyctr_saved_key", default=None)
 # Someone is waiting on a connection test. Where a source's request limit is in use, the test
 # waits this long in total for a turn and then says so, instead of holding the request open.
 DIAGNOSTICS_WAIT_SECONDS = 20
@@ -225,8 +230,16 @@ async def diagnose_integration(provider: str, integration_id: str, config: dict,
                    "The saved configuration meets the adapter's supported format and destination restrictions.")
     except (IntegrationError, ValueError, TypeError):
         _failed_check(checks, "configuration", "configuration")
-    api_key = connector_secret(SimpleNamespace(secret_ref=secret_ref))
-    if api_key and api_key.strip() and not any(c in api_key for c in "\r\n"):
+    db = saved_key.get()
+    source = SimpleNamespace(id=integration_id, provider=provider, config=config, secret_ref=secret_ref)
+    refused = None
+    try:
+        api_key = connector_secret(db, source)
+    except (Locked, Unusable) as error:
+        api_key, refused = None, (str(error), str(error))
+    if refused:
+        _failed_check(checks, "secret", "secret", refused)
+    elif api_key and api_key.strip() and not any(character in api_key for character in "\r\n"):
         _set_check(checks, "secret", "passed", "secret",
                    "A server-side credential value is available. Whether the source accepts it is checked separately.")
     else:

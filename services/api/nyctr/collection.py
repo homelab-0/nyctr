@@ -688,6 +688,24 @@ def _still_holds(db, integration_id: str, started, holder) -> bool:
     ).values(sync_heartbeat=db_now(db.get_bind())).execution_options(synchronize_session=False)).rowcount == 1
 
 
+def _saved_or_server(db, integration):
+    """The key to send, or `(None, reason)`. A saved key never falls back to the environment.
+
+    `reason` is `secret_ref`, `secret`, or the plain sentence for a locked or unusable saved key.
+    """
+    from .secret_store import Locked, Unusable
+
+    try:
+        key = connector_secret(db, integration)
+    except (Locked, Unusable) as error:
+        return None, str(error)
+    if key:
+        return key, None
+    if SECRET_REF.fullmatch(integration.secret_ref or "") is None:
+        return None, "secret_ref"
+    return None, "secret"
+
+
 async def collect_integration(factory, settings, integration_id: str, actor: str | None, *,
                               attempt: int | None = None, hold=None):
     """Collect one live integration under a database lease and store its snapshot atomically.
@@ -710,15 +728,14 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         integration = db.get(Integration, integration_id)
         if not integration:
             return None, "missing"
-        if not SECRET_REF.fullmatch(integration.secret_ref):
-            return None, "secret_ref"
-        api_key = connector_secret(integration)
-        if not api_key:
-            return None, "secret"
-        # The name that supplied the secret, and the status to put back if this read fails. An edit can
-        # land during the lookup above. The rollback below ends this snapshot, so a later load already
-        # includes that edit; comparing against the later load would keep the secret resolved here.
+        api_key, problem = _saved_or_server(db, integration)
+        if problem:
+            return None, problem
+        # The name and settings that supplied the secret, and the status to put back if this read fails.
+        # An edit can land during the lookup above. The rollback below ends this snapshot, so a later
+        # load already includes that edit; comparing against the later load would keep the secret resolved here.
         read_ref = integration.secret_ref
+        read_config = json.loads(json.dumps(integration.config or {}))
         previous = integration.status
         holder = holder_id(db.get_bind())
         # The read above holds a transaction. End it before freeing a dead holder, or that write waits
@@ -743,14 +760,14 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         # the lease is held, so read the source again and use only the settings saved now.
         db.refresh(integration)
         started = integration.sync_started_at
-        if integration.secret_ref != read_ref:
-            api_key = connector_secret(integration)
-            if not api_key:
-                # A new secret name always leaves the source "configured"; give the lease back as that.
+        if integration.secret_ref != read_ref or (integration.config or {}) != read_config:
+            api_key, problem = _saved_or_server(db, integration)
+            if problem or not api_key:
+                # Where it reads changed before the lease. Give it back as needing a test, and send nothing.
                 integration.status = "configured"
                 clear_lease(integration)
                 db.commit()
-                return None, "secret"
+                return None, problem or "secret"
         # Nobody else stores for this source while the lease is held, so its last record is final.
         since, earlier = _resume_from(db, integration)
         name, clock, stored = integration.name, time.monotonic(), []

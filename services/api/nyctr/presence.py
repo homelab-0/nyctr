@@ -50,6 +50,7 @@ from .deps import TIE_DAYS, admin, columns, get_db, identity, live_ties
 from .integrations import IntegrationError, core, registry
 from .models import Audit, DevicePresence, Integration, Resource, Setting, User, utc, utcnow
 from .retention import is_missing
+from .secret_store import Locked, Unusable
 from .security import audit, digest
 from .sites import PORTAL
 
@@ -276,7 +277,10 @@ def _holders(db: Session, integration: Integration, site: Resource | None, addre
     answering. None means nobody can say: the read failed and the inventory is old.
     """
     provider = registry.find(integration.provider)
-    secret = connector_secret(integration)
+    try:
+        secret = connector_secret(db, integration)
+    except (Locked, Unusable):
+        secret = None
     answer = None
     if provider and provider.client_at and secret:
         key = (integration.id, site.source_id if site is not None else None, str(address))

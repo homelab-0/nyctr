@@ -57,13 +57,13 @@ def test_connector_secret_returns_only_a_matching_name(monkeypatch):
     monkeypatch.setenv("NYCTR_CONNECTOR_SECRET_OFFICE", "fabricated-key")
     monkeypatch.setenv("OTHER_SECRET", "fabricated-other")
     source = SimpleNamespace(secret_ref="NYCTR_CONNECTOR_SECRET_OFFICE")
-    assert connector_secret(source) == "fabricated-key"
+    assert connector_secret(None, source) == "fabricated-key"
     monkeypatch.setenv("NYCTR_CONNECTOR_SECRET_OFFICE", "")
-    assert connector_secret(source) == ""
+    assert connector_secret(None, source) == ""
     monkeypatch.setenv("NYCTR_CONNECTOR_SECRET_OFFICE", "bad\r\ncredential")
-    assert connector_secret(source) == "bad\r\ncredential"
+    assert connector_secret(None, source) == "bad\r\ncredential"
     monkeypatch.delenv("NYCTR_CONNECTOR_SECRET_OFFICE")
-    assert connector_secret(source) is None
+    assert connector_secret(None, source) is None
     refused = (
         "OTHER_SECRET",
         "",
@@ -75,10 +75,10 @@ def test_connector_secret_returns_only_a_matching_name(monkeypatch):
     for name in refused:
         if isinstance(name, str) and name:
             monkeypatch.setenv(name, "fabricated-key")
-        assert connector_secret(SimpleNamespace(secret_ref=name)) is None
+        assert connector_secret(None, SimpleNamespace(secret_ref=name)) is None
     long_name = "NYCTR_CONNECTOR_SECRET_" + "A" * 100
     monkeypatch.setenv(long_name, "fabricated-key")
-    assert connector_secret(SimpleNamespace(secret_ref=long_name)) == "fabricated-key"
+    assert connector_secret(None, SimpleNamespace(secret_ref=long_name)) == "fabricated-key"
 
 
 def test_access_treats_an_empty_connector_secret_as_missing(monkeypatch):

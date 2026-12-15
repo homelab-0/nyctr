@@ -144,7 +144,8 @@ def test_the_attention_list_names_sources_that_stored_only_part_and_the_assistan
         tmp_path, monkeypatch):
     """A partial source and one with gaps are ranked for every reader of the list; a failed one is listed once.
 
-    The assistant's evidence pack is built apart from this list and says of a source only what it said before.
+    The assistant's evidence pack is built apart from this list. Of a source it
+    adds only whether a key can be sent, and never the key.
     """
     source_hits(monkeypatch, [{GAP: "source_error", OTHER: None}])
     app = live_app(tmp_path)
@@ -165,9 +166,12 @@ def test_the_attention_list_names_sources_that_stored_only_part_and_the_assistan
         with app.state.session_factory() as db:
             pack, _refs = evidence_pack(db, app.state.settings)
             dns = next(item for item in pack["sources"] if item["name"] == "Office DNS")
-            assert set(dns) == {"ref", "kind", "name", "provider", "status", "last_collected"}
+            assert set(dns) == {"ref", "kind", "name", "provider", "status", "last_collected",
+                                "has_a_working_credential"}
+            assert dns["has_a_working_credential"] == "yes"
             sent = json.dumps(pack)
-            assert all(text not in sent for text in (GAP, OTHER, NOTES[GAP][0], NOTES[GAP][1], "could not read"))
+            assert all(text not in sent for text in (
+                GAP, OTHER, NOTES[GAP][0], NOTES[GAP][1], "could not read", "fabricated-key"))
             # Once it fails, the one "is not collecting" entry covers it.
             db.get(Integration, "dns").status = "error"
             db.commit()
