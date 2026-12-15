@@ -742,9 +742,9 @@ def test_two_devices_of_one_member_keep_separate_requests(tmp_path, database, re
         assert len(ids) == 2 and None not in ids
         rows = filed_for(app, overlap)
         assert {row.device_id for row in rows} == {"gw:client:laptop", "gw:client:phone"}
-        for _status, found, text in raced:
+        for _status, found, body in raced:
             other = next(value for value in ids if value != found)
-            assert other not in text
+            assert other not in body
         clear_quota(app, "sam")
         real = statements._open_request
         state = {"left": 2}

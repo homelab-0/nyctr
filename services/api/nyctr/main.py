@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, func, select, update
@@ -305,6 +306,11 @@ def create_app(settings: Settings | None = None):
     app.state.engine = engine
     app.state.session_factory = factory
     app.add_middleware(RequestBodyLimit, max_body_size=32768)
+
+    # Our own checks use this error too. A threat-feed block longer than an advertising block loses its sentence here. The page already stops that case.
+    @app.exception_handler(RequestValidationError)
+    async def unreadable_request(_request: Request, _exc: RequestValidationError):
+        return JSONResponse({"detail": "That request could not be read."}, status_code=422)
 
     @app.middleware("http")
     async def security_headers(request, call_next):
