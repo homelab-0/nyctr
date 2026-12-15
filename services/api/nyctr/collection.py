@@ -736,6 +736,9 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         integration = db.get(Integration, integration_id)
         if not integration:
             return None, "missing"
+        # Read the revision before opening the key. A replace that commits between the two
+        # leaves the new key beside the old revision, and the check after the lease sends nothing.
+        read_revision = _saved_revision(db, integration.id)
         api_key, problem = _saved_or_server(db, integration)
         if problem:
             return None, problem
@@ -744,7 +747,6 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         # load already includes that edit; comparing against the later load would keep the secret resolved here.
         read_ref = integration.secret_ref
         read_config = json.loads(json.dumps(integration.config or {}))
-        read_revision = _saved_revision(db, integration.id)
         previous = integration.status
         holder = holder_id(db.get_bind())
         # The read above holds a transaction. End it before freeing a dead holder, or that write waits

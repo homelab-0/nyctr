@@ -416,3 +416,41 @@ def test_an_address_edit_before_the_lease_sends_nothing(tmp_path, request, kind,
         snapshot, error = asyncio.run(collect_integration(
             app.state.session_factory, app.state.settings, saved["id"], "person"))
         assert used == [] and snapshot is None, (used, error)
+
+
+@BOTH
+def test_a_key_replaced_during_the_revision_read_is_never_the_old_key(tmp_path, request, kind, monkeypatch):
+    """A replace that commits inside the first revision read never sends the key saved before it."""
+    app, _data = _app(tmp_path, request, kind)
+    import nyctr.collection as collection
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = _create(client, headers).json()
+        with app.state.session_factory() as db:
+            row = db.get(Integration, saved["id"])
+            row.status, row.last_sync = "connected", utcnow()
+            db.commit()
+        used, calls = [], []
+        real = collection._saved_revision
+
+        def replace_then_read(db, integration_id):
+            if not calls:
+                replaced = client.put(f"/api/integrations/{saved['id']}", headers=headers, json=_replace(
+                    headers, saved["credential"]["revision"]))
+                assert replaced.status_code == 200, replaced.text
+            calls.append(1)
+            return real(db, integration_id)
+
+        async def collect(provider, integration_id, config, api_key, **_kwargs):
+            used.append(api_key)
+            return Snapshot()
+
+        monkeypatch.setattr(collection, "_saved_revision", replace_then_read)
+        monkeypatch.setattr("nyctr.integrations.collect", collect)
+        snapshot, error = asyncio.run(collect_integration(
+            app.state.session_factory, app.state.settings, saved["id"], "person"))
+        assert used == [OTHER] and snapshot is not None and error is None
+        assert KEY not in used
+        kept = _secrets(app, saved["id"])
+        assert len(kept) == 1 and kept[0].revision != saved["credential"]["revision"]
