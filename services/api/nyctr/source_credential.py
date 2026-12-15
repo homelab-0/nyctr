@@ -271,7 +271,7 @@ def write(db: Session, settings, integration, plan: Plan, actor: str) -> None:
 def forget(db: Session, settings, owner_id: str) -> tuple[str, str]:
     """Remove the saved key with the source. A source with no saved key is left as it is.
 
-    A locked store refuses the removal when a key is there, and does not refuse a source that has none.
+    The saved row is deleted without opening it, so a locked key file does not block removal.
     """
     if _saved(db, owner_id) is None:
         return "server", "kept"

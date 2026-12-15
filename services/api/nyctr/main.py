@@ -627,11 +627,14 @@ def create_app(settings: Settings | None = None):
                                db: Session = Depends(get_db)):
         """Change a saved source, validated as a new one is; a refused change leaves the row untouched.
 
-        Name and numeric settings change at any time and keep the status. Where it reads (other
-        settings, or one server secret name for another) changes only until it first stores a
-        collection and sends it back to "configured"; after that, add a new source. Replacing a
-        typed key is allowed after collection and sends it back to "configured". The audit record
-        names changed fields, never values.
+        Name and numeric settings change at any time and keep the status. An address or other
+        non-numeric setting changes only until the first stored collection; after that, add a
+        new source. One non-empty server secret name for another is the same kind of move:
+        that name is which secret the server reads, so it is refused after collection.
+        Switching to a saved key, or removing a saved key while naming a server secret, is not
+        that move. The saved key is bound to the address, and either change only sends the
+        source back to "configured" for a fresh test. Replacing a typed key after collection
+        does the same. The audit record names changed fields, never values.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "Sources cannot be changed in the demo workspace")

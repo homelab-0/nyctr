@@ -131,9 +131,10 @@ def test_a_wrong_missing_or_tampered_key_stays_locked_and_is_not_replaced(tmp_pa
         missing = secret_store.start(db, settings)
         assert missing.state == "locked" and missing.message == secret_key.MISSING_KEY
         assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
-        with pytest.raises(secret_store.Locked):
-            secret_store.drop(db, settings, owner_kind="integration", owner_id="office", field="api_key")
+        secret_store.drop(db, settings, owner_kind="integration", owner_id="office", field="api_key")
+        assert db.scalar(select(Secret)) is None
         db.rollback()
+        assert db.scalar(select(Secret)).token == saved
     assert not path.exists()
     ring(path, Fernet.generate_key())
     written = path.read_bytes()

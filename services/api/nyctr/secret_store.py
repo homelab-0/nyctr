@@ -297,8 +297,8 @@ def open(db: Session, settings: Settings, *, owner_kind: str, owner_id: str, fie
 
 
 def drop(db: Session, settings: Settings, *, owner_kind: str, owner_id: str, field: str) -> None:
+    """Delete the saved row. The ciphertext goes without opening it, so a locked key file does not block this."""
     _owner(owner_kind, owner_id, field)
-    _path_or_locked(db, settings)
     row = _row(db, owner_kind, owner_id, field)
     if row is not None:
         db.delete(row)
