@@ -31,6 +31,7 @@ from . import (
     query,
     removal,
     retention,
+    secret_store,
     statements,
     worker,
 )
@@ -253,8 +254,11 @@ def create_app(settings: Settings | None = None):
         with factory() as db:
             bootstrap(db, settings)
             model.ensure_trace_key(db)
+            decision = secret_store.start(db, settings)
+            db.commit()
             release_abandoned(db, restart_of=holder)
             db.commit()
+        app.state.secret_attention = decision.attention if decision.state == "ready" else ""
         # Requests left analysing are finished in the background. A slow or failed check must not
         # stop the API from serving. A fresh claim is left alone until its hold ends, then tried
         # again, including when the upkeep tick is off. When nothing is being checked, recovery
@@ -305,6 +309,7 @@ def create_app(settings: Settings | None = None):
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = factory
+    app.state.secret_attention = ""
     app.add_middleware(RequestBodyLimit, max_body_size=32768)
 
     # Our own checks use this error too. A threat-feed block longer than an advertising block loses its sentence here. The page already stops that case.
@@ -1070,6 +1075,10 @@ def create_app(settings: Settings | None = None):
             audit(db, None, "integration.nudged", None)
             db.commit()
         return {"queued": True}
+
+    @app.get("/api/secrets/status")
+    def secrets_status(request: Request, _user=Depends(admin), db: Session = Depends(get_db)):
+        return secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
 
     @app.get("/api/users")
     def users(_user=Depends(admin), db: Session = Depends(get_db)):
