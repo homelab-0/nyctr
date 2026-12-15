@@ -175,6 +175,86 @@ def _apply_secret(db: Session, call):
         raise
 
 
+def _save_new_integration(factory, settings: Settings, actor: str, body: dict) -> dict:
+    """Save a source on a worker thread. That thread opens the session it writes with."""
+    from . import source_credential
+    from .integrations import capabilities_for, registry
+
+    prepared = source_credential.prepare(body, creating=True)
+    if registry.find(prepared.provider) is None:
+        raise HTTPException(422, "This release has no integration with that name")
+    config = _checked_config(prepared.provider, prepared.config)
+    source_credential.refuse_copied(prepared.plan, prepared.name, config)
+    with factory() as db:
+        row = Integration(provider=prepared.provider, name=prepared.name, config=config,
+                          secret_ref=prepared.plan.secret_ref, capabilities=capabilities_for(prepared.provider))
+        db.add(row)
+        db.flush()
+        _apply_secret(db, lambda: source_credential.accept_revision(db, row.id, prepared.plan))
+        _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, actor))
+        audit(db, actor, "integration.created", row.id, provider=row.provider, name=row.name,
+              **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
+        db.commit()
+        return integration_json(row, db)
+
+
+def _save_edited_integration(factory, settings: Settings, actor: str, integration_id: str, body: dict) -> dict:
+    """Change a source on a worker thread. That thread opens the session it locks and writes with."""
+    from . import source_credential
+    from .integrations import IntegrationError, registry, validate_config
+
+    prepared = source_credential.prepare(body, creating=False)
+    with factory() as db:
+        row = db.get(Integration, integration_id)
+        if not row:
+            raise HTTPException(404, "Integration not found")
+        provider = registry.find(row.provider)
+        if provider is None:
+            raise HTTPException(422, "This release has no integration for this source, so it cannot be changed")
+        config = _checked_config(row.provider, prepared.config)
+        source_credential.refuse_copied(prepared.plan, prepared.name, config)
+        # Take the row's write lock first, with the collection lease's guard, then read it again:
+        # nothing can change it until this request commits, and no running read is changed under.
+        locked = db.execute(update(Integration).where(
+            Integration.id == integration_id, lease_free_sql(db.get_bind()),
+        ).values(name=Integration.name).execution_options(synchronize_session="fetch"))
+        if locked.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, _COLLECTING)
+        db.refresh(row)
+        if row.status == "syncing":
+            settle_abandoned(db, row, NO_SIGN)
+        try:
+            before = validate_config(row.provider, row.config)
+        except (IntegrationError, ValueError):
+            before = row.config
+        settings_changed = sorted(key for key in set(before) | set(config) if before.get(key) != config.get(key))
+        fields = ((["name"] if prepared.name != row.name else []) + [f"config.{key}" for key in settings_changed]
+                  + (["secret_ref"] if prepared.plan.secret_ref != row.secret_ref else []))
+        kinds = {field.key: field.kind for field in provider.fields}
+        old_ref, new_ref = row.secret_ref or "", prepared.plan.secret_ref or ""
+        server_name_change = old_ref != new_ref and bool(old_ref) and bool(new_ref)
+        moves = server_name_change or any(kinds.get(key) != "number" for key in settings_changed)
+        if moves and row.last_sync is not None:
+            db.rollback()
+            raise HTTPException(409, MOVED_SOURCE)
+        # A kept choice with nothing saved has to be refused before the unchanged-row return.
+        _apply_secret(db, lambda: source_credential.accept_revision(db, integration_id, prepared.plan))
+        if not fields and prepared.plan.action == "kept":
+            db.rollback()
+            return integration_json(row, db)
+        row.name, row.config, row.secret_ref = prepared.name, config, prepared.plan.secret_ref
+        _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, actor))
+        retest = moves or prepared.plan.action in {"replaced", "removed"}
+        if retest:
+            row.status, row.last_error = "configured", None
+            clear_lease(row)
+        audit(db, actor, "integration.updated", integration_id, provider=row.provider, fields=fields,
+              retest=retest, **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
+        db.commit()
+        return integration_json(row, db)
+
+
 class RemovalInput(InputModel):
     """The source's name, typed by the administrator to confirm its removal."""
     name: str = Field(min_length=1, max_length=160)
@@ -595,36 +675,21 @@ def create_app(settings: Settings | None = None):
                               for provider in registry.providers().values()]}
 
     @app.post("/api/integrations", status_code=201)
-    async def add_integration(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
+    async def add_integration(request: Request, user=Depends(admin)):
         """Persist a validated read-only connector and audit its creation for a live administrator.
 
         Demo mode returns 409 before the body is read. A typed key is saved in the same
         transaction as the source. Invalid configuration returns a sanitized 422.
+        The body is read here. Saving it is database work, so it runs off this loop.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "Live integration setup is disabled in demo mode")
-        from . import source_credential
-        from .integrations import capabilities_for, registry
-
-        prepared = source_credential.prepare(await _integration_body(request), creating=True)
-        if registry.find(prepared.provider) is None:
-            raise HTTPException(422, "This release has no integration with that name")
-        config = _checked_config(prepared.provider, prepared.config)
-        source_credential.refuse_copied(prepared.plan, prepared.name, config)
-        row = Integration(provider=prepared.provider, name=prepared.name, config=config,
-                          secret_ref=prepared.plan.secret_ref, capabilities=capabilities_for(prepared.provider))
-        db.add(row)
-        db.flush()
-        _apply_secret(db, lambda: source_credential.accept_revision(db, row.id, prepared.plan))
-        _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, user.id))
-        audit(db, user.id, "integration.created", row.id, provider=row.provider, name=row.name,
-              **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
-        db.commit()
-        return integration_json(row, db)
+        body = await _integration_body(request)
+        actor = user.id
+        return await off_loop(lambda: _save_new_integration(app.state.session_factory, settings, actor, body))
 
     @app.put("/api/integrations/{integration_id}")
-    async def edit_integration(integration_id: str, request: Request, user=Depends(admin),
-                               db: Session = Depends(get_db)):
+    async def edit_integration(integration_id: str, request: Request, user=Depends(admin)):
         """Change a saved source, validated as a new one is; a refused change leaves the row untouched.
 
         Name and numeric settings change at any time and keep the status. An address or other
@@ -635,60 +700,22 @@ def create_app(settings: Settings | None = None):
         that move. The saved key is bound to the address, and either change only sends the
         source back to "configured" for a fresh test. Replacing a typed key after collection
         does the same. The audit record names changed fields, never values.
+        The body is read here. The row lock and the save run off this loop.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "Sources cannot be changed in the demo workspace")
-        from . import source_credential
-        from .integrations import IntegrationError, registry, validate_config
+        from .integrations import registry
 
-        row = db.get(Integration, integration_id)
-        if not row:
-            raise HTTPException(404, "Integration not found")
-        provider = registry.find(row.provider)
-        if provider is None:
-            raise HTTPException(422, "This release has no integration for this source, so it cannot be changed")
-        prepared = source_credential.prepare(await _integration_body(request), creating=False)
-        config = _checked_config(row.provider, prepared.config)
-        source_credential.refuse_copied(prepared.plan, prepared.name, config)
-        # Take the row's write lock first, with the collection lease's guard, then read it again:
-        # nothing can change it until this request commits, and no running read is changed under.
-        locked = db.execute(update(Integration).where(
-            Integration.id == integration_id, lease_free_sql(db.get_bind()),
-        ).values(name=Integration.name).execution_options(synchronize_session="fetch"))
-        if locked.rowcount != 1:
-            db.rollback()
-            raise HTTPException(409, _COLLECTING)
-        db.refresh(row)
-        if row.status == "syncing":
-            settle_abandoned(db, row, NO_SIGN)
-        try:
-            before = validate_config(row.provider, row.config)
-        except (IntegrationError, ValueError):
-            before = row.config
-        settings_changed = sorted(key for key in set(before) | set(config) if before.get(key) != config.get(key))
-        fields = ((["name"] if prepared.name != row.name else []) + [f"config.{key}" for key in settings_changed]
-                  + (["secret_ref"] if prepared.plan.secret_ref != row.secret_ref else []))
-        kinds = {field.key: field.kind for field in provider.fields}
-        old_ref, new_ref = row.secret_ref or "", prepared.plan.secret_ref or ""
-        server_name_change = old_ref != new_ref and bool(old_ref) and bool(new_ref)
-        moves = server_name_change or any(kinds.get(key) != "number" for key in settings_changed)
-        if moves and row.last_sync is not None:
-            db.rollback()
-            raise HTTPException(409, MOVED_SOURCE)
-        if not fields and prepared.plan.action == "kept":
-            db.rollback()
-            return integration_json(row, db)
-        _apply_secret(db, lambda: source_credential.accept_revision(db, integration_id, prepared.plan))
-        row.name, row.config, row.secret_ref = prepared.name, config, prepared.plan.secret_ref
-        _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, user.id))
-        retest = moves or prepared.plan.action in {"replaced", "removed"}
-        if retest:
-            row.status, row.last_error = "configured", None
-            clear_lease(row)
-        audit(db, user.id, "integration.updated", integration_id, provider=row.provider, fields=fields,
-              retest=retest, **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
-        db.commit()
-        return integration_json(row, db)
+        with app.state.session_factory() as db:
+            row = db.get(Integration, integration_id)
+            if not row:
+                raise HTTPException(404, "Integration not found")
+            if registry.find(row.provider) is None:
+                raise HTTPException(422, "This release has no integration for this source, so it cannot be changed")
+        body = await _integration_body(request)
+        actor = user.id
+        return await off_loop(lambda: _save_edited_integration(
+            app.state.session_factory, settings, actor, integration_id, body))
 
     @app.get("/api/integrations/{integration_id}/removal")
     def removal_preview(integration_id: str, _user=Depends(admin), db: Session = Depends(get_db)):

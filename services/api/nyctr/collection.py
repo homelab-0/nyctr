@@ -439,6 +439,25 @@ def clear_lease(row) -> None:
     row.sync_started_at = row.sync_holder = row.sync_heartbeat = None
 
 
+def _release_claim(db, integration_id: str, started, holder: str) -> bool:
+    """Give back only the claim this read took. False when that holder no longer has it.
+
+    The match is the holder and the start time read back before the claim committed. A refresh
+    after that commit can already show a lease someone else took, and this update leaves it.
+    """
+    released = db.execute(update(Integration).where(
+        Integration.id == integration_id,
+        Integration.sync_holder == holder,
+        Integration.sync_started_at == started,
+    ).values(
+        status="configured", sync_started_at=None, sync_holder=None, sync_heartbeat=None,
+    ).execution_options(synchronize_session="fetch"))
+    if released.rowcount != 1:
+        db.rollback()
+        return False
+    return True
+
+
 def db_now(bind):
     """The database clock, written so a later comparison of the same value matches.
 
@@ -765,25 +784,28 @@ async def collect_integration(factory, settings, integration_id: str, actor: str
         if locked.rowcount != 1:
             db.rollback()
             return None, "busy" if db.get(Integration, integration_id) else "missing"
-        db.commit()
         # The start time the store matches is the one the database wrote, not this process's clock.
+        # Read it before the commit. A refresh afterwards can already belong to another holder.
+        db.refresh(integration)
+        started = integration.sync_started_at
+        claimed = integration.sync_holder
+        db.commit()
         # An edit may have been saved after the read above and before the lease. None can be while
         # the lease is held, so read the source again and use only the settings saved now.
         db.refresh(integration)
-        started = integration.sync_started_at
         if integration.secret_ref != read_ref or (integration.config or {}) != read_config:
             api_key, problem = _saved_or_server(db, integration)
             if problem or not api_key:
-                # Where it reads changed before the lease. Give it back as needing a test, and send nothing.
-                integration.status = "configured"
-                clear_lease(integration)
+                # Where it reads changed before the lease. Give our claim back, and send nothing.
+                if not _release_claim(db, integration.id, started, claimed):
+                    return None, "replaced"
                 db.commit()
                 return None, problem or "secret"
         if _saved_revision(db, integration.id) != read_revision:
             # The saved key was replaced after this read opened it. The value in hand is the old
             # one, so send nothing and leave the retest the replace asked for.
-            integration.status = "configured"
-            clear_lease(integration)
+            if not _release_claim(db, integration.id, started, claimed):
+                return None, "replaced"
             db.commit()
             return None, "replaced"
         # Nobody else stores for this source while the lease is held, so its last record is final.

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 
 import httpx
 import pytest
@@ -14,7 +15,15 @@ from nyctr.collection import collect_integration
 from nyctr.integrations import Snapshot, core
 from nyctr.models import Audit, Integration, Secret, User, utcnow
 from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
-from nyctr.source_credential import COPIED, LOOKS_LIKE, NEED_REMOVE, NOT_A_KEY, UNREADABLE
+from nyctr.source_credential import (
+    COPIED,
+    LOOKS_LIKE,
+    NEED_KEY,
+    NEED_NAME,
+    NEED_REMOVE,
+    NOT_A_KEY,
+    UNREADABLE,
+)
 
 CANARY = "fabricated-canary-SOURCE-KEY-7c2e"
 KEY = "fabricated-source-key-typed"
@@ -711,3 +720,161 @@ def test_a_blank_or_broken_server_secret_is_not_called_working(tmp_path, request
             pack, _refs = evidence_pack(db, app.state.settings)
         assert pack["sources"][0]["has_a_working_credential"] == "yes"
         assert ENV_VALUE not in str(pack)
+
+
+def test_a_padded_provider_and_secret_name_are_accepted_and_a_padded_key_is_not(tmp_path, request):
+    """Spaces around the provider and the server secret name are ignored. Spaces around a key are not."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        created = client.post("/api/integrations", headers=headers, json={
+            "provider": " nextdns ", "name": "Office DNS", "config": {"profile_id": "abc123"},
+            "secret_ref": f" {REFERENCE} "})
+        assert created.status_code == 201, created.text
+        saved = created.json()
+        assert saved["provider"] == "nextdns" and saved["secret_ref"] == REFERENCE
+        padded = _create(client, headers, name="Second DNS", config={"profile_id": "abc124"}, api_key=f" {KEY}")
+        assert padded.status_code == 422 and padded.json()["detail"] == NOT_A_KEY
+        blank = _create(client, headers, name="Third DNS", config={"profile_id": "abc125"}, secret_ref="   ")
+        assert blank.status_code == 422 and blank.json()["detail"] == NEED_NAME
+        assert KEY not in padded.text and _secrets(app) == []
+
+
+def test_a_credential_choice_that_is_not_text_is_refused(tmp_path, request):
+    """A list or an object where the choice or the action belongs is refused, and nothing is saved."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = live_signin(client)
+        listed = _create(client, headers, credential=[])
+        acted = _create(client, headers, name="Second DNS", config={"profile_id": "abc124"}, key_action={})
+        assert listed.status_code == 422 and acted.status_code == 422
+        assert KEY not in listed.text and KEY not in acted.text
+        assert _secrets(app) == []
+
+
+def test_a_deeply_nested_body_is_refused_without_a_server_error(tmp_path, request):
+    """A body that is nested past what the parser can walk is the same refusal as other bad text."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    nested = b"[" * 2000 + b"]" * 2000
+    assert len(nested) < 32768
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = live_signin(client)
+        refused = client.post("/api/integrations", headers=headers, content=nested)
+        assert refused.status_code == 422 and refused.json()["detail"] == UNREADABLE
+        assert _secrets(app) == []
+
+
+def test_a_non_ascii_revision_is_a_conflict_and_writes_nothing(tmp_path, request):
+    """A revision of the right length that is not hex is a conflict, not a server error."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    lookalike = "é" + "a" * 31
+    assert len(lookalike) == 32 and not lookalike.isascii()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = live_signin(client)
+        saved = _create(client, headers).json()
+        refused = client.put(f"/api/integrations/{saved['id']}", headers=headers, json=_replace(headers, lookalike))
+        assert refused.status_code == 409 and refused.json()["detail"] == CONFLICT
+        assert OTHER not in refused.text
+        kept = _secrets(app, saved["id"])
+        assert len(kept) == 1 and kept[0].revision == saved["credential"]["revision"]
+
+
+def test_keeping_a_stored_key_that_was_removed_asks_for_the_key(tmp_path, request, monkeypatch):
+    """After the saved key is gone, keeping a stored key asks for a new one. An unchanged server secret stays."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    monkeypatch.setenv(REFERENCE, ENV_VALUE)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = _create(client, headers).json()
+        removed = client.put(f"/api/integrations/{saved['id']}", headers=headers, json={
+            "name": "Office DNS", "config": {"profile_id": "abc123"}, "secret_ref": "",
+            "credential": "stored", "key_action": "remove",
+            "expected_secret_revision": saved["credential"]["revision"]})
+        assert removed.status_code == 200, removed.text
+        again = client.put(f"/api/integrations/{saved['id']}", headers=headers, json={
+            "name": "Office DNS", "config": {"profile_id": "abc123"}, "secret_ref": "",
+            "credential": "stored", "key_action": "keep"})
+        assert again.status_code == 422 and again.json()["detail"] == NEED_KEY
+        assert _secrets(app, saved["id"]) == []
+        server = client.post("/api/integrations", headers=headers, json={
+            "provider": "nextdns", "name": "Server DNS", "config": {"profile_id": "abc124"},
+            "secret_ref": REFERENCE})
+        assert server.status_code == 201, server.text
+        kept = client.put(f"/api/integrations/{server.json()['id']}", headers=headers, json={
+            "name": "Server DNS", "config": {"profile_id": "abc124"}, "secret_ref": REFERENCE,
+            "credential": "server", "key_action": "keep"})
+        assert kept.status_code == 200, kept.text
+        assert kept.json()["secret_ref"] == REFERENCE and _secrets(app) == []
+
+
+def test_saving_a_source_does_the_database_work_off_the_request(tmp_path, request, monkeypatch):
+    """The body is read on the request. Preparing the save runs on another thread."""
+    import nyctr.source_credential as source_credential
+
+    app, _data = _app(tmp_path, request, "sqlite")
+    seen = {"read": [], "prepare": []}
+    real_read, real_prepare = source_credential.read_object, source_credential.prepare
+
+    def read_object(raw):
+        seen["read"].append(threading.get_ident())
+        return real_read(raw)
+
+    def prepare(body, *, creating):
+        seen["prepare"].append(threading.get_ident())
+        return real_prepare(body, creating=creating)
+
+    monkeypatch.setattr(source_credential, "read_object", read_object)
+    monkeypatch.setattr(source_credential, "prepare", prepare)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        created = _create(client, headers)
+        assert created.status_code == 201, created.text
+        renamed = client.put(f"/api/integrations/{created.json()['id']}", headers=headers, json={
+            "name": "Renamed DNS", "config": {"profile_id": "abc123"}, "secret_ref": "",
+            "credential": "stored", "key_action": "keep"})
+        assert renamed.status_code == 200, renamed.text
+    assert len(seen["read"]) == 2 and len(seen["prepare"]) == 2
+    assert seen["read"][0] != seen["prepare"][0] and seen["read"][1] != seen["prepare"][1]
+
+
+@BOTH
+def test_a_lease_taken_over_before_the_check_is_left_in_place(tmp_path, request, kind, monkeypatch):
+    """A replace noticed after the lease was taken does not clear a claim that now belongs to someone else."""
+    from datetime import UTC, datetime
+
+    app, _data = _app(tmp_path, request, kind)
+    import nyctr.collection as collection
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = _create(client, headers).json()
+        used, calls = [], []
+        real = collection._saved_revision
+
+        def steal_on_the_check(db, integration_id):
+            calls.append(1)
+            if len(calls) < 2:
+                return real(db, integration_id)
+            with app.state.session_factory() as other:
+                row = other.get(Integration, saved["id"])
+                row.status = "syncing"
+                row.sync_holder = "intruder"
+                row.sync_started_at = datetime(2001, 1, 1, tzinfo=UTC)
+                row.sync_heartbeat = row.sync_started_at
+                other.commit()
+            return "not-the-revision-read-before-the-lease"
+
+        async def collect(provider, integration_id, config, api_key, **_kwargs):
+            used.append(api_key)
+            return Snapshot()
+
+        monkeypatch.setattr(collection, "_saved_revision", steal_on_the_check)
+        monkeypatch.setattr("nyctr.integrations.collect", collect)
+        snapshot, error = asyncio.run(collect_integration(
+            app.state.session_factory, app.state.settings, saved["id"], "person"))
+        with app.state.session_factory() as db:
+            row = db.get(Integration, saved["id"])
+            holder, started, status = row.sync_holder, row.sync_started_at, row.status
+        assert used == [] and snapshot is None and error == "replaced"
+        assert holder == "intruder" and started.year == 2001 and status == "syncing"
+        assert KEY not in used
