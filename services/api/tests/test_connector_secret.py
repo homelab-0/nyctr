@@ -201,7 +201,7 @@ def _reads_environment(source):
                 node.value in _ENV_NAMES | {"Settings"} or node.value.endswith("/environ")):
             return True
         if id(node) not in annotations:
-            if isinstance(node, ast.Name) and node.id == "Settings":
+            if isinstance(node, ast.Name) and node.id in settings | {"Settings"}:
                 return True
             if isinstance(node, ast.Attribute) and node.attr == "Settings":
                 return True
@@ -279,6 +279,9 @@ def test_environment_reads_stay_on_the_named_list():
         'from . import config\nmake = config.Settings\nmake()\n',
         'from .config import Settings\n[Settings][0]()\n',
         'from .config import Settings\nimport functools\nfunctools.partial(Settings)()\n',
+        'from .config import Settings as S\ndef build(make=S):\n    return make()\n',
+        'from .config import Settings as S\n[S][0]()\n',
+        'from .config import Settings as S\nimport functools\nfunctools.partial(S)()\n',
         'open("/proc/self/environ", "rb").read()\n',
     )
     assert all(_reads_environment(source) for source in aliases)
@@ -289,6 +292,7 @@ def test_environment_reads_stay_on_the_named_list():
         "import os.path\nos.path.join('a', 'b')\n",
         'from nyctr.config import Settings\ndef start(settings: Settings) -> None:\n    return None\n',
         'from nyctr.config import Settings\nheld: Settings | None = None\n',
+        'from nyctr.config import Settings as S\ndef start(settings: S) -> S:\n    return settings\n',
         'open("/tmp/fabricated", "rb").read()\n',
     )
     assert not any(_reads_environment(source) for source in ordinary)

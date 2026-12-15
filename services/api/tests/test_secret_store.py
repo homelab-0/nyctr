@@ -567,3 +567,28 @@ def test_an_operator_file_never_replaces_a_mismatched_check_token(tmp_path):
         assert started.state == "locked" and started.message == secret_key.SERVER_UNREADABLE
         assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
         assert list(db.scalars(select(Secret))) == []
+
+
+def test_a_reseal_that_cannot_sync_leaves_the_check_token(tmp_path, monkeypatch):
+    """A generated key that cannot be synced does not replace the check token."""
+    settings, data, factory, _decision = _ready(tmp_path)
+    path = data / "keys" / "secrets.key"
+    path.unlink()
+    with factory() as db:
+        created = secret_store.start(db, settings)
+        db.rollback()
+        stale = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert created.attention == secret_key.MADE
+    monkeypatch.setattr(secret_key, "_sync_published", lambda _path: False)
+    with factory() as db:
+        started = secret_store.start(db, settings)
+        assert started.state == "locked" and started.message == secret_key.UNSYNCED
+        assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == stale
+    monkeypatch.setattr(secret_key, "_sync_published", lambda _path: True)
+    with factory() as db:
+        again = secret_store.start(db, settings)
+        db.commit()
+        assert again.state == "ready" and again.attention == ""
+        fresh = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        assert fresh != stale
+        assert secret_key.unseal(fresh.encode(), again.location) == secret_store.CHECK_PLAIN
