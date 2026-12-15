@@ -99,9 +99,9 @@ def test_only_the_resolver_reads_a_connector_secret_from_the_environment():
 
     Mentioning the name, in a validation pattern or in a sentence, is fine.
     Reading the value is not. Model and notice credentials use other prefixes
-    and stay in their own modules. This is a tripwire, not a proof: a name
-    built from pieces, or an environment read under an unusual alias, can
-    get past it.
+    and stay in their own modules. This scan looks for the connector prefix.
+    An alias, or another way of naming the environment, is covered by
+    test_environment_reads_stay_on_the_named_list.
     """
     offenders = []
     for path in sorted(ROOT.rglob("*.py")):
@@ -122,3 +122,126 @@ def test_only_the_resolver_reads_a_connector_secret_from_the_environment():
     assert offenders == []
     resolver = (ROOT / RESOLVER).read_text()
     assert PREFIX in resolver and ENV_READ.search(resolver)
+
+
+# Each module here reads the process environment. A new reader has to be named, with a reason.
+ENVIRONMENT_READERS = {
+    "config.py": "Settings loads NYCTR_ names through its env_prefix.",
+    "connector_secret.py": "The one reader for a connector credential.",
+    "integrations/core.py": "Connector host names and the CA bundle come from the environment.",
+    "main.py": "Starting the app with Settings() and no arguments reads the environment.",
+    "model.py": "A model credential is the environment value named by the connection.",
+    "notices.py": "A notice signing secret is the environment value named on the record.",
+}
+_ENV_NAMES = frozenset({"environ", "environb", "getenv", "getenvb"})
+_ENV_MODULES = frozenset({"posix", "nt", "pydantic_settings"})
+
+
+def _settings_names(tree):
+    """Local names that point at Settings, including a rename and a later assignment."""
+    names = set()
+    copies = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "Settings":
+                    names.add(alias.asname or alias.name)
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Name)):
+            copies.append((node.targets[0].id, node.value.id))
+    changed = True
+    while changed:
+        changed = False
+        for dest, src in copies:
+            if src in names and dest not in names:
+                names.add(dest)
+                changed = True
+    return names
+
+
+def _reads_environment(source):
+    """True when source names an environment read, an environment module, or Settings."""
+    tree = ast.parse(source)
+    settings = _settings_names(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _ENV_NAMES:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in _ENV_NAMES:
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in _ENV_NAMES | {"Settings"}:
+            return True
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".", 1)[0] in _ENV_MODULES:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module.split(".", 1)[0] in _ENV_MODULES:
+                return True
+            if module == "os" and any(alias.name == "*" or alias.name in _ENV_NAMES for alias in node.names):
+                return True
+            if any(alias.name == "*" for alias in node.names) and (module == "config" or module.endswith(".config")):
+                return True
+        elif isinstance(node, ast.Subscript):
+            value = node.value
+            if (isinstance(value, ast.Attribute) and value.attr == "modules"
+                    and isinstance(value.value, ast.Name) and value.value.id == "sys"):
+                return True
+        elif isinstance(node, ast.keyword) and node.arg == "env_prefix":
+            return True
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and (func.id == "Settings" or func.id in settings):
+                return True
+            if isinstance(func, ast.Attribute) and func.attr == "Settings":
+                return True
+    return False
+
+
+def test_environment_reads_stay_on_the_named_list():
+    """os.environ and getenv stay in the named modules, whatever they are called in the file."""
+    found = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("*.py")
+        if _reads_environment(path.read_text())
+    )
+    assert found == sorted(ENVIRONMENT_READERS), found
+    assert all(ENVIRONMENT_READERS.values())
+    aliases = (
+        'from os import environ as E\nE["NYCTR_CONNECTOR_SECRET_" + n]\n',
+        'import os as o\no.environ.get("NYCTR_CONNECTOR_SECRET_X")\n',
+        'import os as o\no.getenv("NYCTR_MODEL_SECRET_X")\n',
+        'from os import *\ngetenv("NYCTR_MODEL_SECRET_X")\n',
+        '__import__("os").environ["NYCTR_CONNECTOR_SECRET_X"]\n',
+        'import importlib\nimportlib.import_module("os").getenv("NYCTR_MODEL_SECRET_X")\n',
+        'from importlib import import_module as load\nload("os").environb["NYCTR_CONNECTOR_SECRET_X"]\n',
+        'import os as o\ngetattr(o, "environ")\n',
+        'mod = __import__("os")\nmod.getenvb("NYCTR_MODEL_SECRET_X")\n',
+        'import os\n\ndef read(flag):\n    if flag:\n        b = os\n    c = b\n    return c.getenv("NYCTR_X")\n',
+        'import os\nc = b\nb = os\nc.getenv("NYCTR_X")\n',
+        'from nyctr.config import Settings\nSettings(mode="demo")\n',
+        'from .config import Settings\nSettings()\n',
+        'from nyctr.config import Settings as S\nApp = S\nApp(mode="demo")\n',
+        'import nyctr.config as cfg\ncfg.Settings(mode="demo")\n',
+        'import os.path\ndef f():\n    return os.getenv("NYCTR_MODEL_SECRET_X")\n',
+        'import sys\nsys.modules["os"].environ\n',
+        'import posix\nposix.environ\n',
+        'from os import path\npath.os.environ\n',
+        'import subprocess\nsubprocess.os.getenv("NYCTR_MODEL_SECRET_X")\n',
+        'import os\nvars(os)["environ"]\n',
+        'import os\nm = (m := os)\nm.environ\n',
+        'import os\nm, _ = os, 1\nm.getenv("NYCTR_X")\n',
+        'import os\ndef f(m=os):\n    return m.environ\n',
+        'from .config import *\nSettings()\n',
+        'import nyctr.config as config\ngetattr(config, "Settings")()\n',
+        'from pydantic_settings import BaseSettings\nclass Extra(BaseSettings):\n    pass\n',
+        'import nt\nnt.environ\n',
+    )
+    assert all(_reads_environment(source) for source in aliases)
+    ordinary = (
+        "import os\nos.open('/tmp/fabricated')\n",
+        "import os as o\no.path.join('a', 'b')\n",
+        "from os.path import join\njoin('a', 'b')\n",
+        "import os.path\nos.path.join('a', 'b')\n",
+    )
+    assert not any(_reads_environment(source) for source in ordinary)
