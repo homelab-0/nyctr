@@ -504,10 +504,8 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
     is not made here. The caller's session is only passed on: nothing here commits it
     or rolls it back. `current_trace` is set to this call's trace id, or to none.
 
-    A console connection that saved a typed key sends nothing. The key is checked and
-    then discarded, and neither the server's key nor a named secret is used in its
-    place. A named secret and the server's own key are sent when the connection says
-    to use them. A deployment call uses the connection it was given.
+    A saved typed key sends nothing and no other key is used in its place. The choice
+    is read on a session that closes before anything is sent.
 
     Raises Refused, before anything is sent, when the connection may not be
     used. Raises ModelError when no usable answer came back: `refused` (with
@@ -520,10 +518,11 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
     if connection.source == "console":
         check(connection, settings)
     if db is not None and connection.source == "console":
-        kind = _choice(db, settings, connection)
-        if kind == "stored":
-            status = model_credential.key_status(db, settings, connection.endpoint)
-            raise Refused(status or NOT_SENT)
+        with Session(db.get_bind()) as own:
+            kind = _choice(own, settings, connection)
+            if kind == "stored":
+                status = model_credential.key_status(own, settings, connection.endpoint)
+                raise Refused(status or NOT_SENT)
         key = None if kind == "none" else _key(connection, settings)
     else:
         # Without the database a blank name could be a typed key, no key, or the server's key.

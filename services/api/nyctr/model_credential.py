@@ -102,7 +102,7 @@ def read_object(raw: bytes) -> dict:
         raise Unreadable()
     try:
         loaded = json.loads(bytes(raw).decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_reject_constant)
-    except (UnicodeError, json.JSONDecodeError, ValueError, Unreadable):
+    except (UnicodeError, json.JSONDecodeError, RecursionError, ValueError, Unreadable):
         raise Unreadable() from None
     if not isinstance(loaded, dict):
         raise Unreadable()
@@ -169,7 +169,7 @@ def prepare(body: dict) -> Plan:
     if action == "replaced":
         raise HTTPException(422, REPLACE_ONLY)
     if kind == "reference":
-        if not isinstance(reference, str) or not reference:
+        if not isinstance(reference, str) or not reference.strip():
             raise HTTPException(422, NEED_NAME)
         return Plan(kind, action, reference, None, expected, True, fields)
     if reference:

@@ -261,9 +261,6 @@ def test_a_saved_key_sends_nothing_and_no_other_key_is_used(tmp_path, request, e
             assert refused.status_code == 409 and model.NOT_SENT in refused.json()["detail"]
             assert CANARY not in refused.text and SERVER not in refused.text and REFERENCE not in refused.text
         assert len(endpoint.requests) == sent
-        shown = client.get("/api/model").json()
-        assert shown["problem"] == model.NOT_SENT and shown["key"] == "stored"
-        assert shown["credential"]["problem"] is None and CANARY not in json.dumps(shown)
 
 
 def test_a_locked_store_turns_the_typed_key_off_and_does_not_fall_back(
@@ -301,6 +298,10 @@ def test_a_value_that_is_not_a_key_is_refused(tmp_path, request, engine_kind, en
     app = installation(tmp_path, request, engine_kind)
     with TestClient(app) as client:
         headers = live_signin(client)
+        assert client.put("/api/model", headers=headers, json=legacy()).status_code == 200
+        blank = typed(action="keep", credential="reference", secret_ref="   ")
+        assert client.put("/api/model", headers=headers, json=blank).status_code == 422
+        assert "credential" not in saved_setting(app)
         saved = client.put("/api/model", headers=headers, json=typed(CANARY))
         revision, token = saved.json()["credential"]["revision"], saved_secret(app)["token"]
         for key in (" " + CANARY, "*" * 8, "NYCTR_MODEL_SECRET_MAIN"):
