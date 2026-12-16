@@ -103,3 +103,8 @@ export function useAuth() {
   if (!value) throw new Error('Missing authentication context');
   return value;
 }
+
+/** The signed-in person's id, or null where no session is held. For wording such as "you". */
+export function useSignedInId(): string | null {
+  return useContext(AuthContext)?.user?.id ?? null;
+}

@@ -508,6 +508,18 @@ export interface AssistantConfig {
 }
 /** How much a call to the model says about itself to a tracing proxy. */
 export type TraceStyle = 'off' | 'standard' | 'proxy' | 'proxy_body';
+/** How the model's key is supplied: typed here and saved, a named server secret, the server's own, or none. */
+export type ModelKeyChoice = 'stored' | 'reference' | 'server' | 'none';
+/** What the server says about the model's key. The key itself never comes back. */
+export interface ModelCredential {
+  source: ModelKeyChoice;
+  saved: boolean;
+  saved_at: string | null;
+  /** An id; the card says only "you" or "another administrator". */
+  saved_by: string | null;
+  revision: string | null;
+  problem: string | null;
+}
 /** The model connection in force, as an administrator sees it. The key is never part of it. */
 export interface ModelConnection {
   connected: boolean;
@@ -516,7 +528,8 @@ export interface ModelConnection {
   /** The name of the server secret that holds the key; empty when none is named. */
   secret_ref: string;
   /** Where the key comes from: a named secret, the server's own setting, or no key at all. */
-  key: 'reference' | 'server' | 'none';
+  key: 'stored' | 'reference' | 'server' | 'none';
+  credential: ModelCredential;
   trace: TraceStyle;
   timeout_seconds: number;
   /** Where the value came from: saved in the Console, the server's settings, or nowhere. */
