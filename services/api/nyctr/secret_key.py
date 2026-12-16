@@ -736,7 +736,8 @@ def finish_rotation(path: str | Path, expected: bytes) -> None:
 def retire_key_file(path: str | Path) -> str:
     """Move a valid generated key file aside so the next start can create one.
 
-    The aside name is ``secrets.key.forgotten-<UTC>`` and its mode is 0600. A damaged file, or
+    The aside name is ``secrets.key.forgotten-<UTC>`` and its mode is 0600. The mode is set
+    before the name moves. A mode change that fails leaves the name in place. A damaged file, or
     anything that is not a regular file, stays where it is.
     """
     name = _path(path)
@@ -757,12 +758,12 @@ def retire_key_file(path: str | Path) -> str:
                     break
                 aside = f"{name.name}.forgotten-{stamp}-{extra}"
                 extra += 1
-            os.rename(name.name, aside, src_dir_fd=keys_fd, dst_dir_fd=keys_fd)
-            descriptor = os.open(aside, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=keys_fd)
+            descriptor = os.open(name.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=keys_fd)
             try:
                 os.fchmod(descriptor, 0o600)
             finally:
                 _close(descriptor)
+            os.rename(name.name, aside, src_dir_fd=keys_fd, dst_dir_fd=keys_fd)
             os.fsync(keys_fd)
             return aside
         except OSError:

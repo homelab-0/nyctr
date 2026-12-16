@@ -128,6 +128,57 @@ def test_retire_sets_a_readable_file_aside_and_leaves_a_damaged_one(tmp_path):
     assert list(path.parent.glob("secrets.key.forgotten-*")) == [aside]
 
 
+def test_retire_sets_the_mode_before_the_name_moves(tmp_path, monkeypatch):
+    """The aside is mode 0600 before its name changes."""
+    path = _plant(tmp_path, Fernet.generate_key() + b"\n")
+    path.chmod(0o640)
+    order = []
+    real_fchmod, real_rename = os.fchmod, os.rename
+
+    def fchmod(*args, **kwargs):
+        order.append("mode")
+        return real_fchmod(*args, **kwargs)
+
+    def rename(*args, **kwargs):
+        order.append("name")
+        return real_rename(*args, **kwargs)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    monkeypatch.setattr(os, "rename", rename)
+    secret_key.hold_for_rotation(path)
+    try:
+        aside_name = secret_key.retire_key_file(path)
+    finally:
+        secret_key.release_rotation()
+    aside = path.parent / aside_name
+    assert order == ["mode", "name"]
+    assert not path.exists()
+    assert aside.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_failed_mode_change_leaves_the_live_name(tmp_path, monkeypatch):
+    """A mode change that fails does not move the live name, and no aside is created."""
+    path = _plant(tmp_path, Fernet.generate_key() + b"\n")
+    path.chmod(0o640)
+
+    def refuse_mode(*args, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "fchmod", refuse_mode)
+    secret_key.hold_for_rotation(path)
+    try:
+        try:
+            secret_key.retire_key_file(path)
+        except secret_key.KeyUnavailable:
+            pass
+        else:
+            raise AssertionError("the mode change was allowed")
+    finally:
+        secret_key.release_rotation()
+    assert path.is_file() and path.stat().st_mode & 0o777 == 0o640
+    assert list(path.parent.glob("*.forgotten-*")) == []
+
+
 def test_retire_does_not_follow_a_symlink(tmp_path):
     """A link at the generated name is not renamed, and the file it points at is not changed."""
     keys = _directory(tmp_path)
