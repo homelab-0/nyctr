@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,8 @@ LOCK_REFUSED = ("Nyctr could not lock its key directory. Check that the filesyst
                 "then start again. Nothing new was saved.")
 PENDING = "Saved keys are not available until Nyctr starts again."
 LOCK_WAIT = 5.0
+_rotation_gate = threading.Lock()
+_rotation = threading.local()
 
 
 class KeyUnavailable(ValueError):
@@ -507,6 +510,268 @@ def startup(*, demo: bool, operator_file: str, data_dir: str, require_mount: boo
         return Decision(state="unavailable", message=NOWHERE, location=str(path))
     return _durable(Decision(state="ready", message=str(path), source="generated", location=str(path),
                              attention=MADE if wrote else ""), secret_count=secret_count)
+
+
+def _checkpoint(step: str) -> None:
+    """One durable rotation step has finished. A test may stop the process here."""
+    return None
+
+
+def file_state(path: str | Path) -> str:
+    """Say whether a key file is missing, damaged, a symlink, or a readable regular file.
+
+    A symlink is reported as ``link`` and is never replaced here. Anything else that
+    cannot be read as a key is ``damaged`` and is left byte for byte.
+    """
+    try:
+        info = os.lstat(_path(path))
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, KeyUnavailable):
+        return "damaged"
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            read_keyring(path)
+        except KeyUnavailable:
+            return "damaged"
+        return "link"
+    if not stat.S_ISREG(info.st_mode):
+        return "damaged"
+    try:
+        read_keyring(path)
+    except KeyUnavailable:
+        return "damaged"
+    return "ready"
+
+
+def key_lines(path: str | Path) -> list[bytes]:
+    """Return the keys in a file ``read_keyring`` accepts, first key first. The file is not written."""
+    try:
+        read_keyring(path)
+        with os.fdopen(os.open(_path(path), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as source:
+            raw = source.read(FILE_LIMIT + 1)
+    except OSError:
+        raise KeyUnavailable() from None
+    lines = raw.removesuffix(b"\n").split(b"\n")
+    if len(raw) > FILE_LIMIT or not 1 <= len(lines) <= 3:
+        raise KeyUnavailable()
+    return lines
+
+
+def rotate_token(token: bytes, path: str | Path) -> bytes:
+    """Re-encrypt a token with the file's first key. Any key in the file may have sealed it."""
+    try:
+        if not isinstance(token, bytes) or not 1 <= len(token) <= TOKEN_LIMIT:
+            raise KeyUnavailable()
+        rotated = read_keyring(path).rotate(token)
+        if not isinstance(rotated, bytes) or not 1 <= len(rotated) <= TOKEN_LIMIT:
+            raise KeyUnavailable()
+        return rotated
+    except (OSError, InvalidToken, TypeError, ValueError):
+        raise KeyUnavailable() from None
+
+
+def _held(path: Path) -> tuple[int, int]:
+    """Lock the data directory and open ``keys``. Both descriptors belong to the caller.
+
+    A rotation that already holds the directory reuses that hold. Closing the returned copies
+    does not release it. A copy that is not returned is closed.
+    """
+    if getattr(_rotation, "held", False):
+        data_fd, keys_fd = _rotation.fds
+        first = os.dup(data_fd)
+        try:
+            return first, os.dup(keys_fd)
+        except BaseException:
+            _close(first)
+            raise
+    data_fd = os.open(path.parent.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not _lock(data_fd, fcntl.LOCK_EX):
+            raise KeyBusy()
+        keys_fd = os.open(path.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=data_fd)
+    except BaseException:
+        _close(data_fd)
+        raise
+    return data_fd, keys_fd
+
+
+def hold_for_rotation(path: str | Path) -> None:
+    """Keep later rotations out until ``release_rotation`` after the caller's commit.
+
+    Two separate opens in this process conflict under the directory lock, the same as another
+    process. The in-process gate lets this thread take the lock again without waiting on its own
+    descriptor. ``begin_rotation`` and ``finish_rotation`` reuse the held descriptors.
+    """
+    if getattr(_rotation, "held", False):
+        _rotation.depth += 1
+        return
+    # Before the wait, so a test can see this thread is blocked while another still holds the lock.
+    _checkpoint("waiting")
+    if not _rotation_gate.acquire(timeout=LOCK_WAIT):
+        raise KeyBusy()
+    try:
+        data_fd, keys_fd = _held(_path(path))
+    except OSError:
+        _rotation_gate.release()
+        raise KeyUnavailable() from None
+    except BaseException:
+        _rotation_gate.release()
+        raise
+    _rotation.held = True
+    _rotation.depth = 1
+    _rotation.fds = (data_fd, keys_fd)
+    _checkpoint("held")
+
+
+def release_rotation() -> None:
+    """Drop one rotation hold on this thread. A thread that does not hold one returns."""
+    depth = getattr(_rotation, "depth", 0)
+    if depth > 1:
+        _rotation.depth = depth - 1
+        return
+    if not getattr(_rotation, "held", False):
+        return
+    data_fd, keys_fd = _rotation.fds
+    _rotation.held = False
+    _rotation.depth = 0
+    _rotation.fds = None
+    _close(keys_fd)
+    _close(data_fd)
+    _rotation_gate.release()
+
+
+def _lines_at(keys_fd: int, path: Path) -> list[bytes]:
+    """Read key lines through the directory descriptor. A symlink is refused."""
+    info = os.lstat(path.name, dir_fd=keys_fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise KeyUnavailable()
+    read_keyring(path)
+    descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=keys_fd)
+    with os.fdopen(descriptor, "rb") as source:
+        raw = source.read(FILE_LIMIT + 1)
+    lines = raw.removesuffix(b"\n").split(b"\n")
+    if len(raw) > FILE_LIMIT or not 1 <= len(lines) <= 3:
+        raise KeyUnavailable()
+    return lines
+
+
+def _publish_at(keys_fd: int, path: Path, payload: bytes, step: str) -> None:
+    """Write a complete key file beside the current one, sync it, then rename it into place.
+
+    The name that is already in place is not opened for writing. A crash before the rename
+    leaves that file as it was.
+    """
+    if not payload.endswith(b"\n") or len(payload) > FILE_LIMIT:
+        raise KeyUnavailable()
+    info = os.fstat(keys_fd)
+    if not _owned(info) or info.st_mode & 0o077:
+        raise KeyUnavailable()
+    found = os.lstat(path.name, dir_fd=keys_fd)
+    if not stat.S_ISREG(found.st_mode):
+        raise KeyUnavailable()
+    _lines_at(keys_fd, path)
+    temp = "." + path.name + ".new"
+    try:
+        os.unlink(temp, dir_fd=keys_fd)
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(temp, flags, 0o600, dir_fd=keys_fd)
+    with os.fdopen(descriptor, "wb") as target:
+        os.fchmod(target.fileno(), 0o600)
+        target.write(payload)
+        target.flush()
+        os.fsync(target.fileno())
+    os.fsync(keys_fd)
+    _checkpoint(step + "-temp")
+    os.rename(temp, path.name, src_dir_fd=keys_fd, dst_dir_fd=keys_fd)
+    os.fsync(keys_fd)
+    _checkpoint(step + "-renamed")
+
+
+def _turn(path: Path):
+    """Lock the key directory. A filesystem error is the same fixed refusal as a key that cannot be read."""
+    try:
+        return _held(path)
+    except OSError:
+        raise KeyUnavailable() from None
+
+
+def begin_rotation(path: str | Path) -> None:
+    """Publish ``[new, old]`` when the file holds one key. A pair already in place is kept."""
+    name = _path(path)
+    data_fd, keys_fd = _turn(name)
+    try:
+        try:
+            lines = _lines_at(keys_fd, name)
+            if len(lines) == 1:
+                _publish_at(keys_fd, name, Fernet.generate_key() + b"\n" + lines[0] + b"\n", "pair")
+            else:
+                _checkpoint("pair-kept")
+        except OSError:
+            raise KeyUnavailable() from None
+    finally:
+        _close(keys_fd)
+        _close(data_fd)
+
+
+def finish_rotation(path: str | Path, expected: bytes) -> None:
+    """Publish ``[new]`` when it is still this rotation's first key. A newer pair is left as it is."""
+    name = _path(path)
+    data_fd, keys_fd = _turn(name)
+    try:
+        try:
+            lines = _lines_at(keys_fd, name)
+            if len(lines) > 1 and isinstance(expected, bytes) and lines[0] == expected:
+                _publish_at(keys_fd, name, lines[0] + b"\n", "single")
+        except OSError:
+            raise KeyUnavailable() from None
+    finally:
+        _close(keys_fd)
+        _close(data_fd)
+
+
+def retire_key_file(path: str | Path) -> str:
+    """Move a valid generated key file aside so the next start can create one.
+
+    The aside name is ``secrets.key.forgotten-<UTC>`` and its mode is 0600. The mode is set
+    before the name moves. A mode change that fails leaves the name in place. A damaged file, or
+    anything that is not a regular file, stays where it is.
+    """
+    name = _path(path)
+    data_fd, keys_fd = _turn(name)
+    try:
+        try:
+            info = os.lstat(name.name, dir_fd=keys_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise KeyUnavailable()
+            _lines_at(keys_fd, name)
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            aside = f"{name.name}.forgotten-{stamp}"
+            extra = 2
+            while True:
+                try:
+                    os.lstat(aside, dir_fd=keys_fd)
+                except FileNotFoundError:
+                    break
+                aside = f"{name.name}.forgotten-{stamp}-{extra}"
+                extra += 1
+            descriptor = os.open(name.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=keys_fd)
+            try:
+                os.fchmod(descriptor, 0o600)
+            finally:
+                _close(descriptor)
+            os.rename(name.name, aside, src_dir_fd=keys_fd, dst_dir_fd=keys_fd)
+            os.fsync(keys_fd)
+            return aside
+        except OSError:
+            raise KeyUnavailable() from None
+    finally:
+        _close(keys_fd)
+        _close(data_fd)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
