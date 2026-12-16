@@ -3,6 +3,7 @@
 import json
 import logging
 from contextlib import contextmanager
+from datetime import timedelta
 
 import pytest
 from conftest import live_app, live_signin
@@ -12,7 +13,7 @@ from test_collection_store import postgres_database
 from test_notices import _close, _serve
 
 from nyctr import assistant, notices
-from nyctr.models import Audit, Notice, Secret, Setting, User
+from nyctr.models import AccessRequest, Audit, Integration, Notice, Observation, Secret, Setting, User, utcnow
 from nyctr.secret_store import CONFLICT, LOCKED
 from nyctr.source_credential import COPIED, LOOKS_LIKE, NOT_A_KEY, STORED_NAME
 
@@ -185,20 +186,30 @@ def test_a_key_copied_into_the_address_is_refused(tmp_path, request, kind):
 
 
 def test_denied_callers_write_nothing_and_learn_nothing(tmp_path, request, client, admin_headers):
-    """A member, the portal, a missing token, the demo and a foreign page cannot save a signing secret."""
+    """A member, the portal, a missing token, the demo and a foreign page cannot change how notices are signed."""
     app, _data = _app(tmp_path, request, "sqlite", "http://127.0.0.1:9")
     payload = _body("http://127.0.0.1:9", api_key=CANARY)
+    keep = {"target": "http://127.0.0.1:9/hook", "credential": "stored", "key_action": "keep",
+            "secret_ref": "", "api_key": CANARY}
+    remove = {"target": "http://127.0.0.1:9/hook", "credential": "none", "key_action": "remove",
+              "secret_ref": "", "expected_secret_revision": CANARY}
+    writes = (("put", "/api/notices", payload), ("put", "/api/notices", keep),
+              ("put", "/api/notices", remove), ("post", "/api/notices/test", {"note": CANARY}))
+
+    def denied(caller, headers, method, url, body):
+        got = getattr(caller, method)(url, headers=headers, json=body)
+        assert got.status_code == 403 and CANARY not in got.text, (method, got.status_code)
+
     with TestClient(app) as live:
         headers = live_signin(live)
-        missing = live.put("/api/notices", json=payload)
-        assert missing.status_code == 403 and CANARY not in missing.text
-        foreign = live.put("/api/notices", headers={**headers, "Origin": "http://evil.example"}, json=payload)
-        assert foreign.status_code == 403 and CANARY not in foreign.text
+        for method, url, body in writes:
+            denied(live, {}, method, url, body)
+            denied(live, {**headers, "Origin": "http://evil.example"}, method, url, body)
         with live.app.state.session_factory() as db:
             db.scalar(select(User)).role = "member"
             db.commit()
-        member = live.put("/api/notices", headers=headers, json=payload)
-        assert member.status_code == 403 and CANARY not in member.text
+        for method, url, body in writes:
+            denied(live, headers, method, url, body)
         assert _rows(app) == []
     portal_dir = tmp_path / "portal"
     portal_dir.mkdir()
@@ -211,7 +222,8 @@ def test_denied_callers_write_nothing_and_learn_nothing(tmp_path, request, clien
         assert refused.status_code == 403 and CANARY not in refused.text
         assert _rows(portal) == []
     demo = client.put("/api/notices", headers=admin_headers, json=payload)
-    assert demo.status_code == 409 and CANARY not in demo.text
+    assert demo.status_code == 409 and demo.json()["detail"] == "Notices cannot be set in the demo workspace."
+    assert CANARY not in demo.text
 
 
 def test_the_canary_stays_out_of_responses_audit_attention_logs_and_the_evidence_pack(
@@ -416,3 +428,68 @@ def test_a_key_that_will_not_open_at_send_holds(tmp_path, request, kind, monkeyp
         assert server.hits == []
         with app.state.session_factory() as db:
             assert db.get(Notice, notice_id).state == "due"
+
+
+@BOTH
+def test_saved_by_names_the_person(tmp_path, request, kind):
+    """Setup is told who saved the key, not that person's account id."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        shown = client.put("/api/notices", headers=headers, json=_body(origin)).json()["credential"]
+        with app.state.session_factory() as db:
+            admin = db.scalar(select(User))
+        assert shown["saved_by"] == admin.name
+        assert shown["saved_by"] != admin.id
+
+
+@BOTH
+def test_saved_by_an_unnamed_account_is_an_administrator(tmp_path, request, kind):
+    """An account whose name is blank is shown as an administrator, never by its email."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        with app.state.session_factory() as db:
+            admin = db.scalar(select(User))
+            admin.name = "   "
+            admin.email = "someone@example.test"
+            db.commit()
+        shown = client.get("/api/notices", headers=headers).json()["credential"]
+        assert shown["saved_by"] == "an administrator"
+
+
+@BOTH
+def test_a_keep_refuses_an_address_that_contains_the_saved_key(tmp_path, request, kind):
+    """Keeping the address, or the old card saving it, does not store the key in the path."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, _app_unused, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        kept = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/hook/{KEY}", "credential": "stored", "key_action": "keep", "secret_ref": ""})
+        legacy = client.put("/api/notices", headers=headers, json={"target": f"{origin}/x/{KEY}", "secret_ref": ""})
+        assert (kept.status_code, legacy.status_code) == (422, 422)
+        assert kept.json()["detail"] == COPIED and KEY not in kept.text and KEY not in legacy.text
+
+
+@BOTH
+def test_a_typed_key_is_scrubbed_when_the_notice_is_queued(tmp_path, request, kind):
+    """Member text that contains the saved key is scrubbed before the notice is stored."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin, api_key=CANARY)).status_code == 200
+        with app.state.session_factory() as db:
+            db.add(User(id="probe-member", email="m@example.net", name=f"Pat {CANARY}", role="member"))
+            db.add(Integration(id="dns", provider="nextdns", name="Office DNS", config={"profile_id": "abc123"},
+                               secret_ref="NYCTR_CONNECTOR_SECRET_DNS", status="connected"))
+            db.flush()
+            db.add(Observation(id="probe-b", integration_id="dns", device_name="Pat's phone",
+                               domain="blocked.example", source="acme_dns", reason=f"list {CANARY}",
+                               observed_at=utcnow(), expires_at=utcnow() + timedelta(hours=1),
+                               evidence_kind="observed", attribution="assigned", risk_score=None,
+                               risk_explanation=""))
+            db.flush()
+            row = AccessRequest(id="probe-r", block_id="probe-b", domain="blocked.example",
+                                device_name="Pat's phone", requester_id="probe-member",
+                                reason=f"please {CANARY}", duration_minutes=30, status="pending",
+                                decision_note=f"note {CANARY}", risk_score=None)
+            db.add(row)
+            db.flush()
+            queued = notices.waiting(db, app.state.settings, row)
+            db.commit()
+            stored = json.dumps(db.get(Notice, queued.id).payload)
+        assert CANARY not in stored

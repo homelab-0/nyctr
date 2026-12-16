@@ -209,6 +209,19 @@ def _signing_secret(db: Session, saved: Saved, problem: str | None) -> str:
         return ""
 
 
+def _queue_secret(db: Session) -> str:
+    """The secret to remove from a notice while it waits. A saved key is used when it opens."""
+    if notice_credential.present(db):
+        try:
+            return notice_credential.value(db)
+        except (Locked, Unusable):
+            return ""
+    saved, problem = _load(db)
+    if problem or not saved.secret_ref:
+        return ""
+    return _secret_value(saved.secret_ref)
+
+
 def _addr(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     address = ipaddress.ip_address(value.split("%", 1)[0])
     mapped = getattr(address, "ipv4_mapped", None)
@@ -516,7 +529,7 @@ def waiting(db: Session, settings: Settings, row: AccessRequest) -> Notice | Non
     opened = row.status == "auto_approved" and row.decided_by == "rule"
     if (not pending and not opened) or _exists(db, "request_waiting", row.id):
         return None
-    secret = _secret_value(_load(db)[0].secret_ref)
+    secret = _queue_secret(db)
     person = db.get(User, row.requester_id)
     observation = db.get(Observation, row.block_id) if row.block_id else None
     name = person.name if person and person.name else "Someone"
@@ -531,7 +544,7 @@ def stuck(db: Session, settings: Settings, lease: Lease) -> Notice | None:
     """Queue one notice that this opening could not be removed. A later try does not queue another."""
     if lease.status not in ("active", "unconfirmed") or _exists(db, "lease_stuck", lease.id):
         return None
-    secret = _secret_value(_load(db)[0].secret_ref)
+    secret = _queue_secret(db)
     request = None
     link = f"{settings.public_url}/#/access"
     if lease.request_id and (row := db.get(AccessRequest, lease.request_id)):
@@ -545,7 +558,7 @@ def stuck(db: Session, settings: Settings, lease: Lease) -> Notice | None:
 
 
 def _queue_test(db: Session, settings: Settings) -> Notice:
-    secret = _secret_value(_load(db)[0].secret_ref)
+    secret = _queue_secret(db)
     notice_id = uid()
     notice = _add(db, settings, "test", notice_id, "This is a test", ["Nyctr can reach this address."], None,
                   f"{settings.public_url}/#/setup?tab=system", secret, notice_id)
@@ -644,14 +657,14 @@ def save(db: Session, settings: Settings, body: PutBody) -> Saved:
     if secret_ref and not SECRET_REF.fullmatch(secret_ref):
         raise Refused("The secret's name must start with NYCTR_NOTICE_SECRET_ and use only capital letters, "
                       "digits and underscores.")
+    target = _stored_target(db, settings, body.target)
+    notice_credential.refuse_kept_copy(db, target)
     if notice_credential.present(db):
         if secret_ref:
             raise Refused("Remove the saved key before naming a server secret.")
-        saved = Saved(target=_stored_target(db, settings, body.target), secret_ref="",
-                      credential="stored")
+        saved = Saved(target=target, secret_ref="", credential="stored")
     else:
-        saved = Saved(target=_stored_target(db, settings, body.target), secret_ref=secret_ref,
-                      credential="server" if secret_ref else "none")
+        saved = Saved(target=target, secret_ref=secret_ref, credential="server" if secret_ref else "none")
     _put_setting(db, saved)
     return saved
 
@@ -896,6 +909,8 @@ async def put_notices(request: Request, user=Depends(admin), db: Session = Depen
         raise HTTPException(422, f"Not saved. {refusal}") from None
     name = body.get("secret_ref") if isinstance(body.get("secret_ref"), str) else ""
     notice_credential.refuse_copied(plan, plan.target, target, name)
+    if plan.api_key is None:
+        notice_credential.refuse_kept_copy(db, target)
     _apply(db, settings, user, plan, target)
     return describe(db, settings)
 
