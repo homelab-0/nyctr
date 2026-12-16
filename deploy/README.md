@@ -122,8 +122,12 @@ The key and the database are a pair. Neither is any use without the other. Back
 them up on the same schedule, and **store them apart**: separate volumes, and
 separate backups or a password manager. Then a stolen database backup holds no
 usable keys. Keep old backups of the key as long as you keep the database backups
-they open. Rotating the key replaces the old one, so take a new key backup right
-after every rotation. A database backup made before it needs the old key.
+they open.
+
+To back up: take the key file backup first, then the database backup. Do not
+make a new key or re-encrypt until both have finished. Rotating the key replaces
+the old one, so after any rotation take a new key backup straight away. A
+database backup made before the rotation needs the old key.
 
 **If the key is lost, every typed key is gone for good.** Nyctr keeps running.
 Sources, the model and notices that used a typed key then need it typed again,
