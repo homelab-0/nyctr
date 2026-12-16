@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { post, put, useApi } from '../api';
+import { ApiError, post, put, useApi } from '../api';
 import { failureText } from '../lib/schedule';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
 
@@ -18,6 +18,17 @@ function kindWords(kind: string): string {
   return 'Notice';
 }
 
+type Choice = 'stored' | 'server' | 'none';
+
+interface Credential {
+  source: Choice;
+  saved: boolean;
+  saved_at: string | null;
+  saved_by: string | null;
+  revision: string | null;
+  problem: string | null;
+}
+
 interface Notices {
   target: string;
   secret_ref: string;
@@ -27,17 +38,27 @@ interface Notices {
   editable: boolean;
   hosts: string[];
   recent: NoticeSend[];
+  credential?: Credential;
+}
+
+function choiceOf(row: Notices): Choice {
+  const source = row.credential?.source;
+  if (source === 'stored' || source === 'server' || source === 'none') return source;
+  if (row.secret_ref) return 'server';
+  return 'none';
 }
 
 /**
- * Where Nyctr sends a notice when someone is waiting. The form takes an address and the name of a
- * secret. The secret itself stays on the server, and the notice cannot approve anything.
+ * Where Nyctr sends a notice when someone is waiting. The form takes an address and, when the
+ * administrator chooses, a signing secret. The secret is write-only: it is never shown again.
  */
 export function NoticesPanel() {
   const read = useApi<Notices>('/notices');
   const [saved, setSaved] = useState<Notices | null>(null);
   const [target, setTarget] = useState('');
   const [secretRef, setSecretRef] = useState('');
+  const [choice, setChoice] = useState<Choice>('none');
+  const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -47,27 +68,40 @@ export function NoticesPanel() {
     if (!read.data) return;
     setTarget(read.data.target);
     setSecretRef(read.data.secret_ref);
+    setChoice(choiceOf(read.data));
   }, [read.data]);
+  useEffect(() => () => setDraft(''), []);
   if (!now)
     return read.error ? (
       <ErrorState message={read.error} retry={read.reload} />
     ) : (
       <Loading text="Loading notices…" />
     );
-  const changed = target !== now.target || secretRef !== now.secret_ref;
+  const current = choiceOf(now);
+  const changed =
+    target !== now.target || secretRef !== now.secret_ref || choice !== current || draft !== '';
   const hosts = now.hosts.length
     ? `Whoever runs this server allows notices to ${now.hosts.join(', ')}.`
     : 'Only a public HTTPS address. Whoever runs this server can list another in NYCTR_NOTICE_HOSTS.';
+  const pick = (next: Choice) => {
+    setChoice(next);
+    setDraft('');
+    setNote(null);
+  };
   const run = async (kind: 'save' | 'test') => {
     const sentTarget = target;
     const sentSecret = secretRef;
+    const sentDraft = draft;
     setBusy(kind);
     setError(null);
     setNote(null);
+    if (kind === 'save') setDraft('');
     const keepDraft = (next: Notices) => {
       setSaved(next);
-      setTarget((current) => (current === sentTarget ? next.target : current));
-      setSecretRef((current) => (current === sentSecret ? next.secret_ref : current));
+      setTarget((value) => (value === sentTarget ? next.target : value));
+      setSecretRef((value) => (value === sentSecret ? next.secret_ref : value));
+      const source = next.credential?.source;
+      if (source === 'stored' || source === 'server' || source === 'none') setChoice(source);
     };
     try {
       if (kind === 'test') {
@@ -78,11 +112,24 @@ export function NoticesPanel() {
         else if (latest.state !== 'sent') setError(latest.words);
         else setNote(latest.words);
       } else {
-        keepDraft(await put<Notices>('/notices', { target, secret_ref: secretRef }));
+        const removing = (choice === 'none' || choice === 'server') && Boolean(now.credential?.saved);
+        const action = choice === 'stored' && sentDraft ? 'replace' : removing ? 'remove' : 'keep';
+        const body: Record<string, string> = {
+          target,
+          credential: choice,
+          key_action: action,
+          secret_ref: choice === 'server' ? secretRef : '',
+        };
+        if (action === 'replace') body.api_key = sentDraft;
+        const revision = now.credential?.revision;
+        if ((action === 'replace' || action === 'remove') && revision)
+          body.expected_secret_revision = revision;
+        keepDraft(await put<Notices>('/notices', body));
         setNote('Saved.');
       }
     } catch (caught) {
       setError(failureText(caught));
+      if (caught instanceof ApiError && caught.status === 409) void read.reload();
     }
     setBusy(null);
   };
@@ -90,6 +137,7 @@ export function NoticesPanel() {
     event.preventDefault();
     void run('save');
   };
+  const credential = now.credential;
   return (
     <Panel
       title="Notices"
@@ -98,6 +146,7 @@ export function NoticesPanel() {
       <form className="form-stack" onSubmit={submit} aria-busy={busy !== null}>
         {!now.editable && <Notice>This is the demo workspace. Notices cannot be set here.</Notice>}
         {now.unsigned && now.editable && <Notice>{now.signing}</Notice>}
+        {!now.unsigned && !now.problem && <p className="aside">{now.signing}</p>}
         {now.problem && <InlineError message={now.problem} />}
         <Field
           label="Address"
@@ -114,22 +163,70 @@ export function NoticesPanel() {
             }}
           />
         </Field>
-        <Field
-          label="Name of the secret"
-          hint="The name of a secret on the server, starting with NYCTR_NOTICE_SECRET_. Leave it empty to send without a signature. Never type the secret itself."
-        >
-          <input
-            maxLength={120}
-            autoComplete="off"
-            spellCheck={false}
+        <Field label="Signing" hint="Paste a secret, name one that already exists on the server, or don't sign.">
+          <select
             disabled={!now.editable}
-            value={secretRef}
-            onChange={(event) => {
-              setSecretRef(event.target.value);
-              setNote(null);
-            }}
-          />
+            value={choice}
+            onChange={(event) => pick(event.target.value as Choice)}
+          >
+            <option value="stored">Paste a signing secret</option>
+            <option value="server">Use a server secret</option>
+            <option value="none">Don't sign</option>
+          </select>
         </Field>
+        {choice === 'stored' && (
+          <Field
+            label="Signing secret"
+            hint="Paste the secret. Nyctr saves it and does not show it again."
+          >
+            <input
+              type="password"
+              maxLength={4096}
+              autoComplete="new-password"
+              spellCheck={false}
+              disabled={!now.editable}
+              value={draft}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setNote(null);
+              }}
+            />
+          </Field>
+        )}
+        {choice === 'server' && (
+          <Field
+            label="Name of the secret"
+            hint="The name of a secret on the server, starting with NYCTR_NOTICE_SECRET_. Never type the secret itself."
+          >
+            <input
+              maxLength={120}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={!now.editable}
+              value={secretRef}
+              onChange={(event) => {
+                setSecretRef(event.target.value);
+                setNote(null);
+              }}
+            />
+          </Field>
+        )}
+        {credential?.saved && (
+          <p className="chips">
+            <span className="chip">
+              Key saved
+              {credential.saved_at ? (
+                <>
+                  {' '}
+                  <time dateTime={credential.saved_at}>
+                    {new Date(credential.saved_at).toLocaleString()}
+                  </time>
+                </>
+              ) : null}
+              {credential.saved_by ? ` by ${credential.saved_by}` : ''}
+            </span>
+          </p>
+        )}
         <p className="aside">{hosts}</p>
         {now.recent.length > 0 && (
           <>
