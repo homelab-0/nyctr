@@ -112,7 +112,8 @@ export function NoticesPanel() {
         else if (latest.state !== 'sent') setError(latest.words);
         else setNote(latest.words);
       } else {
-        const removing = (choice === 'none' || choice === 'server') && Boolean(now.credential?.saved);
+        const removing =
+          (choice === 'none' || choice === 'server') && Boolean(now.credential?.saved);
         const action = choice === 'stored' && sentDraft ? 'replace' : removing ? 'remove' : 'keep';
         const body: Record<string, string> = {
           target,
@@ -163,7 +164,10 @@ export function NoticesPanel() {
             }}
           />
         </Field>
-        <Field label="Signing" hint="Paste a secret, name one that already exists on the server, or don't sign.">
+        <Field
+          label="Signing"
+          hint="Paste a secret, name one that already exists on the server, or don't sign."
+        >
           <select
             disabled={!now.editable}
             value={choice}
