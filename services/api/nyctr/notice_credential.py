@@ -255,7 +255,7 @@ def _named(db: Session, actor: str | None) -> str | None:
 
 
 def refuse_locked_move(db: Session, previous: str, target: str) -> None:
-    """Refuse a different address while the saved key is locked.
+    """Refuse a different address while the saved key cannot be opened.
 
     The key cannot be checked, so it is not written into another path. The same address
     is left as it is. Removing the key does not call this.
@@ -267,7 +267,7 @@ def refuse_locked_move(db: Session, previous: str, target: str) -> None:
     except Locked:
         raise HTTPException(409, LOCKED) from None
     except Unusable:
-        return
+        raise HTTPException(409, UNUSABLE) from None
 
 
 def refuse_kept_copy(db: Session, address: str) -> None:
