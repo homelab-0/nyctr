@@ -14,12 +14,56 @@ const empty = {
   editable: true,
   hosts: [],
   recent: [],
+  credential: {
+    source: 'none' as 'stored' | 'server' | 'none',
+    saved: false,
+    saved_at: null,
+    saved_by: null,
+    revision: null,
+    problem: null,
+  },
+};
+
+const withRev = (revision: string) => ({
+  target: 'https://hooks.example',
+  secret_ref: '',
+  unsigned: false,
+  signing: 'Signed.',
+  problem: null,
+  editable: true,
+  hosts: [] as string[],
+  recent: [] as { id: string; kind: string; state: string; words: string }[],
+  credential: {
+    source: 'stored' as const,
+    saved: true,
+    saved_at: '2026-11-16T12:00:00Z',
+    saved_by: '8a6e0f8e-1111-4222-8333-944455556666',
+    revision,
+    problem: null,
+  },
+});
+
+const savedKey = {
+  ...empty,
+  target: 'https://hooks.example',
+  unsigned: false,
+  signing: 'Notices are signed with a saved key. The key stays in Nyctr.',
+  credential: {
+    source: 'stored' as const,
+    saved: true,
+    saved_at: '2026-11-16T12:00:00Z',
+    saved_by: 'Sam',
+    revision: 'rev-1',
+    problem: null,
+  },
 };
 
 beforeEach(() => setCsrfToken('csrf'));
 afterEach(() => {
   cleanup();
   setCsrfToken('');
+  localStorage.clear();
+  sessionStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -31,9 +75,17 @@ describe('the Notices card in Setup', () => {
       'PUT /notices': (body: unknown) => {
         current = {
           ...empty,
-          ...(body as { target: string; secret_ref: string }),
-          unsigned: !(body as { secret_ref: string }).secret_ref,
+          ...(body as object),
+          unsigned: (body as { credential: string }).credential === 'none',
           signing: 'Notices are signed with the secret named here. The secret stays on the server.',
+          credential: {
+            source: 'server' as const,
+            saved: false,
+            saved_at: null,
+            saved_by: null,
+            revision: null,
+            problem: null,
+          },
         };
         return current;
       },
@@ -48,11 +100,17 @@ describe('the Notices card in Setup', () => {
     expect(screen.getByText(/Only a public HTTPS address/)).toBeDefined();
     expect((screen.getByRole('button', { name: 'Test' }) as HTMLButtonElement).disabled).toBe(true);
     await user.type(await screen.findByLabelText(/^Address/), 'https://hooks.example/nyctr');
+    await user.selectOptions(screen.getByLabelText(/^Signing/, { selector: 'select' }), 'server');
     await user.type(screen.getByLabelText(/^Name of the secret/), 'NYCTR_NOTICE_SECRET_MAIN');
     await user.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText('Saved.')).toBeDefined();
     expect(calls.filter((call) => call.method === 'PUT').map((call) => call.body)).toEqual([
-      { target: 'https://hooks.example/nyctr', secret_ref: 'NYCTR_NOTICE_SECRET_MAIN' },
+      {
+        target: 'https://hooks.example/nyctr',
+        secret_ref: 'NYCTR_NOTICE_SECRET_MAIN',
+        credential: 'server',
+        key_action: 'keep',
+      },
     ]);
     await user.click(screen.getByRole('button', { name: 'Test' }));
     expect(await screen.findAllByText('Sent.')).not.toHaveLength(0);
@@ -101,7 +159,12 @@ describe('the Notices card in Setup', () => {
     const pending = new Promise((resolve) => {
       release = resolve;
     });
-    const current = { ...empty, target: 'https://hooks.example' };
+    const current = {
+      ...empty,
+      target: 'https://hooks.example',
+      unsigned: false,
+      credential: { ...empty.credential, source: 'server' as const },
+    };
     mockApi({
       'GET /notices': () => current,
       'POST /notices/test': () => pending,
@@ -185,5 +248,147 @@ describe('the Notices card in Setup', () => {
     await user.click(test);
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('The test is not among the last few sends.');
+  });
+
+  it('shows a saved key without its value, and sends a replacement only when one is typed', async () => {
+    const calls = mockApi({
+      'GET /notices': () => savedKey,
+      'PUT /notices': (body: unknown) => ({ ...savedKey, ...(body as object) }),
+    });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    expect(await screen.findByText(/Key saved/)).toBeDefined();
+    expect(screen.getByText(/by Sam/)).toBeDefined();
+    const field = screen.getByLabelText(/^Signing secret/) as HTMLInputElement;
+    expect(field.value).toBe('');
+    expect(field.autocomplete).toBe('new-password');
+    await user.type(field, 'fabricated-notice-key-typed');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Saved.')).toBeDefined();
+    expect(calls.filter((call) => call.method === 'PUT').map((call) => call.body)).toEqual([
+      {
+        target: 'https://hooks.example',
+        secret_ref: '',
+        credential: 'stored',
+        key_action: 'replace',
+        api_key: 'fabricated-notice-key-typed',
+        expected_secret_revision: 'rev-1',
+      },
+    ]);
+    expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
+    expect(document.body.textContent).not.toContain('fabricated-notice-key-typed');
+  });
+
+  it('removes the saved key only when the administrator chooses not to sign', async () => {
+    const calls = mockApi({
+      'GET /notices': () => savedKey,
+      'PUT /notices': () => ({
+        ...empty,
+        target: 'https://hooks.example',
+      }),
+    });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    await screen.findByText(/Key saved/);
+    await user.selectOptions(screen.getByLabelText(/^Signing/, { selector: 'select' }), 'none');
+    expect(screen.queryByLabelText(/^Signing secret/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Saved.')).toBeDefined();
+    expect(calls.filter((call) => call.method === 'PUT').map((call) => call.body)).toEqual([
+      {
+        target: 'https://hooks.example',
+        secret_ref: '',
+        credential: 'none',
+        key_action: 'remove',
+        expected_secret_revision: 'rev-1',
+      },
+    ]);
+  });
+
+  it('reloads after a conflict and does not send the secret again', async () => {
+    const calls = mockApi({
+      'GET /notices': () => savedKey,
+      'PUT /notices': () => ({
+        __status: 409,
+        detail: 'Someone else saved this first. Reload and try again.',
+      }),
+    });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    const field = await screen.findByLabelText(/^Signing secret/);
+    await user.type(field, 'fabricated-notice-key-typed');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText(/Reload and try again/)).toBeDefined();
+    await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
+    expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(1);
+    expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
+  });
+
+  it('drops a typed secret when the choice changes, and does not store it in the browser', async () => {
+    mockApi({ 'GET /notices': () => savedKey });
+    const user = userEvent.setup();
+    const view = render(<NoticesPanel />);
+    const field = (await screen.findByLabelText(/^Signing secret/)) as HTMLInputElement;
+    await user.type(field, 'fabricated-notice-key-typed');
+    expect(JSON.stringify(localStorage)).not.toContain('fabricated-notice-key-typed');
+    expect(JSON.stringify(sessionStorage)).not.toContain('fabricated-notice-key-typed');
+    await user.selectOptions(screen.getByLabelText(/^Signing/, { selector: 'select' }), 'none');
+    await user.selectOptions(screen.getByLabelText(/^Signing/, { selector: 'select' }), 'stored');
+    expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
+    view.unmount();
+    render(<NoticesPanel />);
+    expect(((await screen.findByLabelText(/^Signing secret/)) as HTMLInputElement).value).toBe('');
+  });
+
+  it('after one save, a 409 reload gives the next replace the new revision', async () => {
+    let serverRev = 'rev-1';
+    let puts = 0;
+    const calls = mockApi({
+      'GET /notices': () => withRev(serverRev),
+      'PUT /notices': () => {
+        puts += 1;
+        if (puts === 1) return withRev('rev-1');
+        if (puts === 2) {
+          serverRev = 'rev-2';
+          return { __status: 409, detail: 'Someone else saved this first. Reload and try again.' };
+        }
+        return withRev('rev-3');
+      },
+    });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    const address = await screen.findByLabelText(/^Address/);
+    await user.clear(address);
+    await user.type(address, 'https://hooks.example/two');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Saved.');
+    await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-one');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText(/Reload and try again/);
+    await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
+    await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-two');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(3));
+    const third = calls.filter((call) => call.method === 'PUT')[2].body as Record<string, string>;
+    expect(third.expected_secret_revision).toBe('rev-2');
+  });
+
+  it("does not preselect don't sign on a fresh card", async () => {
+    mockApi({
+      'GET /notices': () => ({ ...empty, target: '', unsigned: true }),
+    });
+    render(<NoticesPanel />);
+    const select = (await screen.findByLabelText(/^Signing/, {
+      selector: 'select',
+    })) as HTMLSelectElement;
+    expect(select.value).toBe('stored');
+  });
+
+  it('names a person on the chip and hides an account id', async () => {
+    mockApi({ 'GET /notices': () => withRev('rev-1') });
+    render(<NoticesPanel />);
+    await screen.findByText(/Key saved/);
+    expect(screen.getByText(/by an administrator/)).toBeDefined();
+    expect(document.body.textContent).not.toContain('8a6e0f8e-1111-4222-8333-944455556666');
   });
 });
