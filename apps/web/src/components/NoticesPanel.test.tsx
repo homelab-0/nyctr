@@ -24,6 +24,25 @@ const empty = {
   },
 };
 
+const withRev = (revision: string) => ({
+  target: 'https://hooks.example',
+  secret_ref: '',
+  unsigned: false,
+  signing: 'Signed.',
+  problem: null,
+  editable: true,
+  hosts: [] as string[],
+  recent: [] as { id: string; kind: string; state: string; words: string }[],
+  credential: {
+    source: 'stored' as const,
+    saved: true,
+    saved_at: '2026-11-16T12:00:00Z',
+    saved_by: '8a6e0f8e-1111-4222-8333-944455556666',
+    revision,
+    problem: null,
+  },
+});
+
 const savedKey = {
   ...empty,
   target: 'https://hooks.example',
@@ -319,5 +338,57 @@ describe('the Notices card in Setup', () => {
     view.unmount();
     render(<NoticesPanel />);
     expect(((await screen.findByLabelText(/^Signing secret/)) as HTMLInputElement).value).toBe('');
+  });
+
+  it('after one save, a 409 reload gives the next replace the new revision', async () => {
+    let serverRev = 'rev-1';
+    let puts = 0;
+    const calls = mockApi({
+      'GET /notices': () => withRev(serverRev),
+      'PUT /notices': () => {
+        puts += 1;
+        if (puts === 1) return withRev('rev-1');
+        if (puts === 2) {
+          serverRev = 'rev-2';
+          return { __status: 409, detail: 'Someone else saved this first. Reload and try again.' };
+        }
+        return withRev('rev-3');
+      },
+    });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    const address = await screen.findByLabelText(/^Address/);
+    await user.clear(address);
+    await user.type(address, 'https://hooks.example/two');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Saved.');
+    await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-one');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText(/Reload and try again/);
+    await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
+    await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-two');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(3));
+    const third = calls.filter((call) => call.method === 'PUT')[2].body as Record<string, string>;
+    expect(third.expected_secret_revision).toBe('rev-2');
+  });
+
+  it("does not preselect don't sign on a fresh card", async () => {
+    mockApi({
+      'GET /notices': () => ({ ...empty, target: '', unsigned: true }),
+    });
+    render(<NoticesPanel />);
+    const select = (await screen.findByLabelText(/^Signing/, {
+      selector: 'select',
+    })) as HTMLSelectElement;
+    expect(select.value).toBe('stored');
+  });
+
+  it('names a person on the chip and hides an account id', async () => {
+    mockApi({ 'GET /notices': () => withRev('rev-1') });
+    render(<NoticesPanel />);
+    await screen.findByText(/Key saved/);
+    expect(screen.getByText(/by an administrator/)).toBeDefined();
+    expect(document.body.textContent).not.toContain('8a6e0f8e-1111-4222-8333-944455556666');
   });
 });

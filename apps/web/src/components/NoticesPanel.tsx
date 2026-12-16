@@ -43,9 +43,19 @@ interface Notices {
 
 function choiceOf(row: Notices): Choice {
   const source = row.credential?.source;
-  if (source === 'stored' || source === 'server' || source === 'none') return source;
-  if (row.secret_ref) return 'server';
+  if (source === 'stored') return 'stored';
+  if (source === 'server' || row.secret_ref) return 'server';
+  if (source === 'none' && row.target) return 'none';
+  if (!row.target && !row.credential?.saved) return 'stored';
   return 'none';
+}
+
+function savedByWords(savedBy: string | null): string {
+  if (!savedBy) return '';
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(savedBy)) {
+    return ' by an administrator';
+  }
+  return ` by ${savedBy}`;
 }
 
 /**
@@ -57,7 +67,7 @@ export function NoticesPanel() {
   const [saved, setSaved] = useState<Notices | null>(null);
   const [target, setTarget] = useState('');
   const [secretRef, setSecretRef] = useState('');
-  const [choice, setChoice] = useState<Choice>('none');
+  const [choice, setChoice] = useState<Choice | null>(null);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
@@ -78,8 +88,9 @@ export function NoticesPanel() {
       <Loading text="Loading notices…" />
     );
   const current = choiceOf(now);
+  const shown = choice ?? current;
   const changed =
-    target !== now.target || secretRef !== now.secret_ref || choice !== current || draft !== '';
+    target !== now.target || secretRef !== now.secret_ref || shown !== current || draft !== '';
   const hosts = now.hosts.length
     ? `Whoever runs this server allows notices to ${now.hosts.join(', ')}.`
     : 'Only a public HTTPS address. Whoever runs this server can list another in NYCTR_NOTICE_HOSTS.';
@@ -112,14 +123,13 @@ export function NoticesPanel() {
         else if (latest.state !== 'sent') setError(latest.words);
         else setNote(latest.words);
       } else {
-        const removing =
-          (choice === 'none' || choice === 'server') && Boolean(now.credential?.saved);
-        const action = choice === 'stored' && sentDraft ? 'replace' : removing ? 'remove' : 'keep';
+        const removing = (shown === 'none' || shown === 'server') && Boolean(now.credential?.saved);
+        const action = shown === 'stored' && sentDraft ? 'replace' : removing ? 'remove' : 'keep';
         const body: Record<string, string> = {
           target,
-          credential: choice,
+          credential: shown,
           key_action: action,
-          secret_ref: choice === 'server' ? secretRef : '',
+          secret_ref: shown === 'server' ? secretRef : '',
         };
         if (action === 'replace') body.api_key = sentDraft;
         const revision = now.credential?.revision;
@@ -130,7 +140,10 @@ export function NoticesPanel() {
       }
     } catch (caught) {
       setError(failureText(caught));
-      if (caught instanceof ApiError && caught.status === 409) void read.reload();
+      if (caught instanceof ApiError && caught.status === 409) {
+        setSaved(null);
+        void read.reload();
+      }
     }
     setBusy(null);
   };
@@ -170,7 +183,7 @@ export function NoticesPanel() {
         >
           <select
             disabled={!now.editable}
-            value={choice}
+            value={shown}
             onChange={(event) => pick(event.target.value as Choice)}
           >
             <option value="stored">Paste a signing secret</option>
@@ -178,7 +191,7 @@ export function NoticesPanel() {
             <option value="none">Don't sign</option>
           </select>
         </Field>
-        {choice === 'stored' && (
+        {shown === 'stored' && (
           <Field
             label="Signing secret"
             hint="Paste the secret. Nyctr saves it and does not show it again."
@@ -197,7 +210,7 @@ export function NoticesPanel() {
             />
           </Field>
         )}
-        {choice === 'server' && (
+        {shown === 'server' && (
           <Field
             label="Name of the secret"
             hint="The name of a secret on the server, starting with NYCTR_NOTICE_SECRET_. Never type the secret itself."
@@ -227,7 +240,7 @@ export function NoticesPanel() {
                   </time>
                 </>
               ) : null}
-              {credential.saved_by ? ` by ${credential.saved_by}` : ''}
+              {savedByWords(credential.saved_by)}
             </span>
           </p>
         )}
