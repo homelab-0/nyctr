@@ -571,8 +571,11 @@ def rotate_token(token: bytes, path: str | Path) -> bytes:
         raise KeyUnavailable() from None
 
 
-def _held(path: Path) -> tuple[int, int]:
+def _held(path: Path, create: bool = False) -> tuple[int, int]:
     """Lock the data directory and open ``keys``. Both descriptors belong to the caller.
+
+    ``create`` makes a missing ``keys`` folder first, with the mode startup uses. A symlink or a
+    file in its place is still refused.
 
     A rotation that already holds the directory reuses that hold. Closing the returned copies
     does not release it. A copy that is not returned is closed.
@@ -589,15 +592,22 @@ def _held(path: Path) -> tuple[int, int]:
     try:
         if not _lock(data_fd, fcntl.LOCK_EX):
             raise KeyBusy()
-        keys_fd = os.open(path.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                          dir_fd=data_fd)
+        try:
+            keys_fd = os.open(path.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=data_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            _mkdir_private(data_fd, path.parent.name)
+            keys_fd = os.open(path.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=data_fd)
     except BaseException:
         _close(data_fd)
         raise
     return data_fd, keys_fd
 
 
-def hold_for_rotation(path: str | Path) -> None:
+def hold_for_rotation(path: str | Path, create: bool = False) -> None:
     """Keep later rotations out until ``release_rotation`` after the caller's commit.
 
     Two separate opens in this process conflict under the directory lock, the same as another
@@ -612,7 +622,7 @@ def hold_for_rotation(path: str | Path) -> None:
     if not _rotation_gate.acquire(timeout=LOCK_WAIT):
         raise KeyBusy()
     try:
-        data_fd, keys_fd = _held(_path(path))
+        data_fd, keys_fd = _held(_path(path), create)
     except OSError:
         _rotation_gate.release()
         raise KeyUnavailable() from None
