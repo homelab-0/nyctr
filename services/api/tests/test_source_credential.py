@@ -427,6 +427,24 @@ def test_a_copied_key_and_a_server_choice_over_a_saved_key_are_refused(tmp_path,
         assert client.get("/api/integrations").json()[0]["secret_ref"] == ""
 
 
+@BOTH
+def test_a_key_inside_the_name_is_refused_when_adding_and_when_editing(tmp_path, request, kind):
+    """A name that contains the key is refused whole, so the key is never saved or shown in it."""
+    app, _data = _app(tmp_path, request, kind)
+    inside = f"Office {CANARY} DNS"
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        added = _create(client, headers, api_key=CANARY, name=inside)
+        assert added.status_code == 422 and added.json()["detail"] == COPIED
+        assert _rows(app) == []
+        saved = _create(client, headers).json()
+        edited = client.put(f"/api/integrations/{saved['id']}", headers=headers,
+                            json=_replace(headers, saved["credential"]["revision"], api_key=CANARY, name=inside))
+        assert edited.status_code == 422 and edited.json()["detail"] == COPIED
+        assert CANARY not in added.text + edited.text + client.get("/api/integrations").text
+        assert _rows(app) == [(saved["id"], saved["credential"]["revision"])]
+
+
 def test_a_key_typed_into_an_address_is_refused(tmp_path, request, monkeypatch):
     """A key pasted into the address is refused, including after that address is rewritten."""
     monkeypatch.setenv("NYCTR_CONNECTOR_HOSTS", "pihole.example")
