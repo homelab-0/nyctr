@@ -22,20 +22,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http.client import HTTPConnection, HTTPSConnection
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import __version__
+from . import __version__, notice_credential
 from .config import Settings
 from .deps import admin, get_db
 from .models import AccessRequest, Lease, Notice, Observation, Setting, User, uid, utc, utcnow
 from .redact import clean
+from .secret_store import Locked, Unusable
 from .security import audit
 
 router = APIRouter(prefix="/api")
@@ -71,10 +72,11 @@ class Unreachable(OSError):
 
 
 class Saved(BaseModel):
-    """The address and the secret's name. The secret's value is never stored."""
+    """The address and how notices are signed. The secret's value is never stored here."""
     model_config = ConfigDict(extra="forbid")
     target: str = ""
     secret_ref: str = ""
+    credential: Literal["", "stored", "server", "none"] = ""
 
 
 class PutBody(BaseModel):
@@ -165,7 +167,11 @@ def _secret_value(name: str) -> str:
 
 
 def _load(db: Session) -> tuple[Saved, str | None]:
-    """The saved address and secret name, and a sentence when they cannot be used."""
+    """The saved address and how notices are signed, and a sentence when they cannot be used.
+
+    A saved key that cannot be opened holds every notice. It is not sent unsigned, and the server's
+    named secret is not used in its place.
+    """
     row = db.get(Setting, KEY)
     if row is None:
         return Saved(), None
@@ -173,9 +179,12 @@ def _load(db: Session) -> tuple[Saved, str | None]:
         saved = Saved.model_validate(row.value)
     except ValidationError:
         return Saved(), "The saved notice setting cannot be read, so nothing is sent."
-    if not saved.secret_ref:
+    source = notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
+    if source == "none":
         return saved, None
-    if not SECRET_REF.fullmatch(saved.secret_ref):
+    if source == "stored":
+        return saved, notice_credential.metadata(db, credential=saved.credential, secret_ref=saved.secret_ref)["problem"]
+    if not saved.secret_ref or not SECRET_REF.fullmatch(saved.secret_ref):
         return saved, "The secret's name is not one Nyctr can read, so nothing is sent."
     value = os.environ.get(saved.secret_ref)
     if not value:
@@ -183,6 +192,21 @@ def _load(db: Session) -> tuple[Saved, str | None]:
     if "\r" in value or "\n" in value:
         return saved, "The secret named for notices cannot be used, so nothing is sent."
     return saved, None
+
+
+def _signing_secret(db: Session, saved: Saved, problem: str | None) -> str:
+    """The secret for this send, or empty when the notice is unsigned. A locked key does not fall back."""
+    if problem:
+        return ""
+    source = notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
+    if source == "server":
+        return _secret_value(saved.secret_ref)
+    if source != "stored":
+        return ""
+    try:
+        return notice_credential.value(db)
+    except (Locked, Unusable):
+        return ""
 
 
 def _addr(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -578,15 +602,40 @@ def _recent(db: Session) -> list[dict[str, Any]]:
 def describe(db: Session, settings: Settings) -> dict[str, Any]:
     """The notice setting for Setup. The secret's value is never included."""
     saved, problem = _load(db)
-    if saved.secret_ref and not problem:
-        signing = "Notices are signed with the secret named here. The secret stays on the server."
-    elif problem:
+    source = notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
+    if problem:
         signing = problem
+    elif source == "stored":
+        signing = "Notices are signed with a saved key. The key stays in Nyctr."
+    elif source == "server":
+        signing = "Notices are signed with the secret named here. The secret stays on the server."
     else:
         signing = "Notices are sent without a signature. Name a secret to sign them."
-    return {"target": _origin(saved.target), "secret_ref": saved.secret_ref, "unsigned": not saved.secret_ref,
+    return {"target": _origin(saved.target), "secret_ref": saved.secret_ref, "unsigned": source == "none",
             "signing": signing, "problem": problem, "editable": settings.mode != "demo",
-            "hosts": _hosts(settings), "recent": _recent(db)}
+            "hosts": _hosts(settings), "recent": _recent(db),
+            "credential": notice_credential.metadata(db, credential=saved.credential, secret_ref=saved.secret_ref)}
+
+
+def _stored_target(db: Session, settings: Settings, target: str) -> str:
+    """The address to keep. Saving the server again must not drop a path the card does not show."""
+    previous = _load(db)[0].target
+    stripped = target.strip()
+    if not stripped:
+        return ""
+    stored = _normal(stripped, settings)
+    if previous and stored == _origin(previous):
+        return previous
+    return stored
+
+
+def _put_setting(db: Session, saved: Saved) -> None:
+    row = db.get(Setting, KEY)
+    if row is None:
+        db.add(Setting(key=KEY, value=saved.model_dump()))
+    else:
+        row.value = saved.model_dump()
+        row.updated_at = utcnow()
 
 
 def save(db: Session, settings: Settings, body: PutBody) -> Saved:
@@ -595,22 +644,15 @@ def save(db: Session, settings: Settings, body: PutBody) -> Saved:
     if secret_ref and not SECRET_REF.fullmatch(secret_ref):
         raise Refused("The secret's name must start with NYCTR_NOTICE_SECRET_ and use only capital letters, "
                       "digits and underscores.")
-    previous = _load(db)[0].target
-    stripped = body.target.strip()
-    if not stripped:
-        stored = ""
+    if notice_credential.present(db):
+        if secret_ref:
+            raise Refused("Remove the saved key before naming a server secret.")
+        saved = Saved(target=_stored_target(db, settings, body.target), secret_ref="",
+                      credential="stored")
     else:
-        stored = _normal(stripped, settings)
-        # The card shows the server only. Saving that again must not drop a path the card does not show.
-        if previous and stored == _origin(previous):
-            stored = previous
-    saved = Saved(target=stored, secret_ref=secret_ref)
-    row = db.get(Setting, KEY)
-    if row is None:
-        db.add(Setting(key=KEY, value=saved.model_dump()))
-    else:
-        row.value = saved.model_dump()
-        row.updated_at = utcnow()
+        saved = Saved(target=_stored_target(db, settings, body.target), secret_ref=secret_ref,
+                      credential="server" if secret_ref else "none")
+    _put_setting(db, saved)
     return saved
 
 
@@ -664,12 +706,17 @@ def _claim(factory, now: datetime, only: frozenset[str] | None,
     return []
 
 
-def _owns(factory, notice_id: str, token: str) -> bool:
-    """True when this copy still holds the claim. A row lock is not enough."""
+def _still_current(factory, notice_id: str, token: str, read_revision: str | None) -> str:
+    """'send' when this copy holds the claim and the revision read before the open has not moved."""
     with factory() as db:
         found = db.execute(select(Notice.state, Notice.claimed_by).where(Notice.id == notice_id)).first()
+        current = notice_credential.saved_revision(db)
         db.rollback()
-    return found is not None and found.state == "sending" and found.claimed_by == token
+    if found is None or found.state != "sending" or found.claimed_by != token:
+        return "lost"
+    if current != read_revision:
+        return "moved"
+    return "send"
 
 
 def _left(factory, notice_id: str) -> str:
@@ -720,7 +767,10 @@ def _send(factory, settings: Settings, notice_id: str, clock: Callable[[], datet
         if notice is None:
             return "missing"
         saved, problem = _load(db)
-        secret = _secret_value(saved.secret_ref)
+        read_revision = notice_credential.saved_revision(db)
+        secret = _signing_secret(db, saved, problem)
+        held = problem or (notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
+                           == "stored" and not secret)
         payload = _scrub(dict(notice.payload or {}), secret)
         body = dumps(payload)
         if dumps(notice.payload or {}) != body:
@@ -730,14 +780,17 @@ def _send(factory, settings: Settings, notice_id: str, clock: Callable[[], datet
             db.rollback()
         target = saved.target
     _pause("checked")
-    if not target or problem:
+    if not target or held:
         return _finish(factory, notice_id, "restore", None, clock, token)
     headers = {"Content-Type": "application/json", "X-Nyctr-Notice-Id": notice_id}
     if secret:
         headers["X-Nyctr-Signature"] = signature(secret, body, int(utc(clock()).timestamp()))
     _pause("sending")
-    if not _owns(factory, notice_id, token):
+    ready = _still_current(factory, notice_id, token, read_revision)
+    if ready == "lost":
         return _left(factory, notice_id)
+    if ready == "moved":
+        return _finish(factory, notice_id, "restore", None, clock, token)
     try:
         status = _exchange(target, settings, body, headers)
     except Unreachable:
@@ -787,12 +840,8 @@ def get_notices(request: Request, _user=Depends(admin), db: Session = Depends(ge
     return describe(db, request.app.state.settings)
 
 
-@router.put("/notices")
-def put_notices(request: Request, body: Any = Body(None), user=Depends(admin), db: Session = Depends(get_db)):
-    """Save the address and the secret's name. A refusal does not repeat what was typed."""
-    settings = request.app.state.settings
-    if settings.mode == "demo":
-        raise HTTPException(409, "Notices cannot be set in the demo workspace.")
+def _save_legacy(user, db: Session, settings: Settings, body: dict):
+    """An older card sends only the address and a server secret's name."""
     try:
         incoming = PutBody.model_validate(body)
     except ValidationError:
@@ -803,6 +852,51 @@ def put_notices(request: Request, body: Any = Body(None), user=Depends(admin), d
         raise HTTPException(422, f"Not saved. {refusal}") from None
     audit(db, user.id, "notices.changed", KEY, secret_ref=saved.secret_ref, address=_origin(saved.target))
     db.commit()
+    return describe(db, settings)
+
+
+def _apply(db: Session, settings: Settings, user, plan: notice_credential.Plan, target: str):
+    """Store the choice and the secret together. A refusal rolls both back."""
+    secret_ref = plan.secret_ref if plan.credential == "server" else ""
+    saved = Saved(target=target, secret_ref=secret_ref, credential=plan.credential)
+    try:
+        _put_setting(db, saved)
+        notice_credential.accept(db, plan)
+        notice_credential.write(db, settings, plan, user.id)
+        audit(db, user.id, "notices.changed", KEY, address=_origin(saved.target),
+              **notice_credential.recorded(plan.credential, plan.action))
+        db.commit()
+    except (Locked, Unusable) as error:
+        db.rollback()
+        raise HTTPException(409, str(error)) from None
+    except HTTPException:
+        db.rollback()
+        raise
+    return saved
+
+
+@router.put("/notices")
+async def put_notices(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
+    """Save the address and how notices are signed. A refusal does not repeat what was typed."""
+    from .source_credential import Unreadable, read_object
+
+    settings = request.app.state.settings
+    if settings.mode == "demo":
+        raise HTTPException(409, "Notices cannot be set in the demo workspace.")
+    try:
+        body = read_object(await request.body())
+    except Unreadable:
+        raise HTTPException(422, notice_credential.UNREADABLE) from None
+    if not any(key in body for key in notice_credential.TOUCHED):
+        return _save_legacy(user, db, settings, body)
+    plan = notice_credential.prepare(body)
+    try:
+        target = _stored_target(db, settings, plan.target)
+    except Refused as refusal:
+        raise HTTPException(422, f"Not saved. {refusal}") from None
+    name = body.get("secret_ref") if isinstance(body.get("secret_ref"), str) else ""
+    notice_credential.refuse_copied(plan, plan.target, target, name)
+    _apply(db, settings, user, plan, target)
     return describe(db, settings)
 
 
