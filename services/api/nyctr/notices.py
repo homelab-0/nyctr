@@ -913,7 +913,7 @@ async def put_notices(request: Request, user=Depends(admin), db: Session = Depen
     name = body.get("secret_ref") if isinstance(body.get("secret_ref"), str) else ""
     notice_credential.refuse_copied(plan, plan.target, target, name)
     if plan.action != "removed":
-        notice_credential.refuse_locked_move(db, previous, target)
+        notice_credential.refuse_locked_move(db, previous, target, replacing=plan.action == "replaced")
     if plan.api_key is None:
         notice_credential.refuse_kept_copy(db, target)
     _apply(db, settings, user, plan, target)

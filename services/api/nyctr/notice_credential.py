@@ -254,10 +254,11 @@ def _named(db: Session, actor: str | None) -> str | None:
     return name or "an administrator"
 
 
-def refuse_locked_move(db: Session, previous: str, target: str) -> None:
-    """Refuse a different address while the saved key is locked.
+def refuse_locked_move(db: Session, previous: str, target: str, *, replacing: bool = False) -> None:
+    """Refuse a different address while the saved key cannot be opened.
 
-    The key cannot be checked, so it is not written into another path. The same address
+    A keep cannot be checked, so it is not written into another path. Replacing the key
+    may move the address, because the new key is checked on its own. The same address
     is left as it is. Removing the key does not call this.
     """
     if target == previous or not present(db):
@@ -267,7 +268,9 @@ def refuse_locked_move(db: Session, previous: str, target: str) -> None:
     except Locked:
         raise HTTPException(409, LOCKED) from None
     except Unusable:
-        return
+        if replacing:
+            return
+        raise HTTPException(409, UNUSABLE) from None
 
 
 def refuse_kept_copy(db: Session, address: str) -> None:

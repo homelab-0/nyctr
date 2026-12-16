@@ -15,7 +15,7 @@ from test_notices import _close, _serve
 
 from nyctr import assistant, notices
 from nyctr.models import AccessRequest, Audit, Integration, Notice, Observation, Secret, Setting, User, utcnow
-from nyctr.secret_store import CONFLICT, LOCKED
+from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
 from nyctr.source_credential import COPIED, LOOKS_LIKE, NOT_A_KEY, STORED_NAME
 
 CANARY = "fabricated-canary-NOTICE-KEY-4b1d"
@@ -532,6 +532,60 @@ def test_a_locked_store_refuses_an_address_change_and_still_removes(tmp_path, re
             "expected_secret_revision": revision})
         assert removed.status_code == 200, removed.text
         assert removed.json()["unsigned"] is True and _rows(app) == [] and KEY not in removed.text
+
+
+@BOTH
+def test_an_unusable_key_refuses_an_address_change_and_still_removes(tmp_path, request, kind):
+    """A keep or the old card cannot move the address while the key cannot be opened. Removal still can."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        saved = client.put("/api/notices", headers=headers, json=_body(origin))
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["credential"]["revision"]
+        with app.state.session_factory() as db:
+            row = db.scalar(select(Secret))
+            assert row is not None
+            row.token = "gAAAAA" + "x" * 80
+            db.commit()
+        shown = client.get("/api/notices", headers=headers)
+        assert shown.json()["credential"]["problem"] == UNUSABLE
+        moved = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/hook/{KEY}", "credential": "stored", "key_action": "keep", "secret_ref": ""})
+        legacy = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/legacy/{KEY}", "secret_ref": ""})
+        assert moved.status_code == 409 and moved.json()["detail"] == UNUSABLE and KEY not in moved.text
+        assert legacy.status_code == 409 and legacy.json()["detail"] == UNUSABLE and KEY not in legacy.text
+        with app.state.session_factory() as db:
+            assert db.get(Setting, notices.KEY).value["target"] == f"{origin}/hook"
+        same = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/hook", "credential": "stored", "key_action": "keep", "secret_ref": ""})
+        assert same.status_code == 200, same.text
+        removed = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/gone", "credential": "none", "key_action": "remove", "secret_ref": "",
+            "expected_secret_revision": revision})
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["unsigned"] is True and _rows(app) == [] and KEY not in removed.text
+
+
+@BOTH
+def test_an_unusable_key_can_be_replaced_and_moved_together(tmp_path, request, kind):
+    """Typing a new key can change the address in the same save. The old key is not kept."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        saved = client.put("/api/notices", headers=headers, json=_body(origin))
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["credential"]["revision"]
+        with app.state.session_factory() as db:
+            row = db.scalar(select(Secret))
+            assert row is not None
+            row.token = "gAAAAA" + "x" * 80
+            db.commit()
+        replaced = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/moved", "credential": "stored", "key_action": "replace", "secret_ref": "",
+            "api_key": OTHER, "expected_secret_revision": revision})
+        assert replaced.status_code == 200, replaced.text
+        assert replaced.json()["credential"]["problem"] is None
+        assert KEY not in replaced.text and OTHER not in replaced.text
+        with app.state.session_factory() as db:
+            assert db.get(Setting, notices.KEY).value["target"] == f"{origin}/moved"
 
 
 @BOTH
