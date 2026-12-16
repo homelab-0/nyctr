@@ -12,7 +12,7 @@ import {
   Settings2,
   Trash2,
 } from 'lucide-react';
-import { api, label, post, put, relativeTime, useApi } from '../api';
+import { ApiError, api, label, post, put, relativeTime, useApi } from '../api';
 import { useAuth } from '../auth';
 import { mayChange, useNow } from '../lib/format';
 import { nextCollection, useSchedule } from '../lib/schedule';
@@ -32,6 +32,7 @@ import {
   Status,
   Success,
 } from '../components/ui';
+import { KeyChip, SourceKeyFields, type KeyChoice } from '../components/SourceKey';
 import {
   IntegrationDiagnostics,
   useIntegrationDiagnostics,
@@ -80,6 +81,8 @@ function AddIntegration({
   onClose,
   onSaved,
   onPending,
+  onStale,
+  notice,
 }: {
   providers: CatalogProvider[];
   provider: string;
@@ -87,6 +90,9 @@ function AddIntegration({
   onClose: () => void;
   onSaved: () => void;
   onPending?: (pending: boolean) => void;
+  /** The server says the source changed since this form opened. */
+  onStale?: () => void;
+  notice?: string;
 }) {
   const { user } = useAuth();
   const [selected, setSelected] = useState(provider);
@@ -100,8 +106,16 @@ function AddIntegration({
       ]),
     ),
   );
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(notice ?? null);
   const [pending, setPending] = useState(false);
+  // The typed key lives only in this state: never prefilled, never stored, gone on save, cancel
+  // or when the form goes away.
+  const credential = editing?.credential;
+  const [choice, setChoice] = useState<KeyChoice>(
+    editing ? (credential?.source ?? 'server') : 'stored',
+  );
+  const [replacing, setReplacing] = useState(false);
+  const [draft, setDraft] = useState('');
   const demo = user?.mode === 'demo';
   const chosen = providers.find((item) => item.id === selected) || providers[0];
   // Once a source has collected, where it reads (every setting that is not a number, and the
@@ -115,6 +129,10 @@ function AddIntegration({
       open.current = false;
     };
   }, []);
+  const close = () => {
+    setDraft('');
+    onClose();
+  };
   /** Persists connection metadata, leaving source collection to a separate explicit action. */
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -127,20 +145,35 @@ function AddIntegration({
       if (value) config[field.key] = field.kind === 'number' ? Number(value) : value;
     }
     try {
-      const saved = { name: name.trim(), config, secret_ref: secret.trim() };
+      const held = Boolean(credential?.saved) && choice === 'stored' && !replacing;
+      const action =
+        choice === 'server' ? (credential?.saved ? 'remove' : 'keep') : held ? 'keep' : 'replace';
+      const saved = {
+        name: name.trim(),
+        config,
+        secret_ref: choice === 'server' ? secret.trim() : '',
+        credential: choice,
+        key_action: action,
+        ...(action === 'replace' ? { api_key: draft } : {}),
+        ...(action !== 'keep' && credential?.revision
+          ? { expected_secret_revision: credential.revision }
+          : {}),
+      };
       if (editing) await put(`/integrations/${encodeURIComponent(editing.id)}`, saved);
       else await post('/integrations', { provider: chosen.id, ...saved });
       onSaved();
       if (open.current) onClose();
     } catch (e) {
-      setError((e as Error).message);
+      if (editing && e instanceof ApiError && e.status === 409 && onStale) onStale();
+      else setError((e as Error).message);
     } finally {
+      setDraft('');
       setPending(false);
       onPending?.(false);
     }
   };
   return (
-    <Modal title={editing ? 'Edit source' : 'Connect a source'} onClose={onClose}>
+    <Modal title={editing ? 'Edit source' : 'Connect a source'} onClose={close}>
       <form className="modal-body form-stack" onSubmit={submit}>
         {demo && (
           <Notice tone="amber">
@@ -206,20 +239,20 @@ function AddIntegration({
             />
           </Field>
         ))}
-        <Field
-          label={`Credential environment reference${fixed ? ' (cannot be changed)' : ''}`}
-          hint={`${chosen.secret_hint} It stays on the server: enter the name of its environment variable, not the secret itself.`}
-        >
-          <input
-            required
-            value={secret}
-            onChange={(e) => setSecret(e.target.value)}
-            placeholder="NYCTR_CONNECTOR_SECRET_HEAD_OFFICE"
-            pattern="NYCTR_CONNECTOR_SECRET_[A-Z0-9_]+"
-            className="mono"
-            readOnly={fixed}
-          />
-        </Field>
+        <SourceKeyFields
+          credential={credential}
+          choice={choice}
+          onChoice={setChoice}
+          replacing={replacing}
+          onReplacing={setReplacing}
+          draft={draft}
+          onDraft={setDraft}
+          secret={secret}
+          onSecret={setSecret}
+          secretHint={chosen.secret_hint}
+          nameLocked={fixed && !credential?.saved}
+          disabled={pending || demo}
+        />
         {fixed ? (
           <Notice tone="amber">{FIXED_SOURCE}</Notice>
         ) : (
@@ -231,7 +264,7 @@ function AddIntegration({
         )}
         <InlineError message={error} />
         <div className="modal-actions">
-          <button className="button secondary" type="button" onClick={onClose}>
+          <button className="button secondary" type="button" onClick={close}>
             Cancel
           </button>
           <button className="button primary" disabled={pending || demo} type="submit">
@@ -443,6 +476,10 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
   const { user } = useAuth();
   const [add, setAdd] = useState<string | null>(null);
   const [edit, setEdit] = useState<Integration | null>(null);
+  // After a 409 the form is rebuilt from the fresh source, so no earlier value is carried over.
+  const [reopened, setReopened] = useState(0);
+  const changedNotice =
+    'This source changed while you were editing. The form now shows what is saved. Nothing was sent; check it and save again.';
   const [removing, setRemoving] = useState<Integration | null>(null);
   // Where the keyboard goes when the removal dialog closes: its Remove button, or, once the
   // source and its card are gone, the Add connection button.
@@ -637,6 +674,7 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
                     <strong>{nextCollection(schedule.data, now)}</strong>
                   </div>
                 )}
+                <KeyChip credential={integration.credential} />
                 {LEFT_OFF[integration.status] && (
                   <Notice tone="amber">{LEFT_OFF[integration.status].notice}</Notice>
                 )}
@@ -848,10 +886,29 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
       )}
       {edit && (
         <AddIntegration
+          key={reopened}
           providers={providers}
           provider={edit.provider}
           editing={edit}
-          onClose={() => setEdit(null)}
+          notice={reopened ? changedNotice : undefined}
+          onClose={() => {
+            setEdit(null);
+            setReopened(0);
+          }}
+          onStale={async () => {
+            try {
+              const fresh = (await api<Integration[]>('/integrations')).find(
+                (item) => item.id === edit.id,
+              );
+              result.reload();
+              if (fresh) {
+                setEdit(fresh);
+                setReopened((n) => n + 1);
+              } else setEdit(null);
+            } catch {
+              setEdit(null);
+            }
+          }}
           onPending={(busy) =>
             setSaving(({ [edit.id]: was, ...rest }) =>
               busy

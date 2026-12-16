@@ -69,6 +69,15 @@ export interface Finding {
   evidence: string[];
   status: string;
 }
+/** What the server says about a source's key. The key itself never comes back. */
+export interface SourceCredential {
+  source: 'stored' | 'server';
+  saved: boolean;
+  saved_at: string | null;
+  saved_by: string | null;
+  revision: string | null;
+  problem: string | null;
+}
 export interface Integration {
   id: string;
   provider: string;
@@ -78,6 +87,7 @@ export interface Integration {
   last_error: string | null;
   config: Record<string, unknown>;
   secret_ref: string;
+  credential?: SourceCredential;
   capabilities: string[];
   /** Display name of the kind of integration, from the server's catalog. */
   provider_name?: string;
