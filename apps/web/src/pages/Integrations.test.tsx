@@ -1431,7 +1431,7 @@ describe('typing a source key', () => {
   });
 
   it('shows the reason the server gave for any other 409 and keeps the form as it is', async () => {
-    const reason = 'Saved keys are locked. Restore the key file. Nothing was sent.';
+    const reason = 'Saved keys are locked. Ask whoever runs Nyctr to restore the key file.';
     const { dialog, fetchMock, interaction } = await openEdit(typed, async () =>
       jsonResponse({ detail: reason }, 409),
     );

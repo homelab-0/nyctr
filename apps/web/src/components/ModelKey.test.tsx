@@ -10,7 +10,7 @@ import { ModelPanel } from './ModelPanel';
 
 const CANARY = 'canary-KEY-0123456789abcdef';
 const STALE = 'Someone else saved this first. Reload and try again.';
-const LOCKED = 'Saved keys are locked. Restore the key file. Nothing was sent.';
+const LOCKED = 'Saved keys are locked. Ask whoever runs Nyctr to restore the key file.';
 const me = {
   id: 'admin-1',
   email: 'a@example.test',
@@ -344,5 +344,69 @@ describe('testing the model', () => {
     expect(await screen.findByText('The model answered.')).toBeDefined();
     expect(calls.find((c) => c.path === '/model/test')?.body).toEqual({});
     expect(within(document.body).queryByText(CANARY)).toBeNull();
+  });
+});
+
+describe('follow-ups from the reviews', () => {
+  it('empties the key field when changes are discarded, then replacing again starts empty', async () => {
+    const { user } = open(modelWithKey());
+    await user.click(await screen.findByRole('button', { name: 'Replace key' }));
+    await user.type(password()!, CANARY);
+    await user.click(button('Discard changes'));
+    await user.click(await screen.findByRole('button', { name: 'Replace key' }));
+    expect(password()!.value).toBe('');
+  });
+
+  it('sends no secret name unless the choice is a server secret', async () => {
+    const { calls, user } = open(modelConnected(), [modelFixture({ source: 'console' })]);
+    expect(((await screen.findByLabelText(/^Name of the secret/)) as HTMLInputElement).value).toBe(
+      'NYCTR_MODEL_SECRET_MAIN',
+    );
+    await user.click(await radio('No key'));
+    await user.click(button('Save'));
+    await screen.findByText(/^Saved\. Press Test/);
+    expect(puts(calls)).toEqual([
+      expect.objectContaining({ credential: 'none', key_action: 'keep', secret_ref: '' }),
+    ]);
+  });
+
+  it('clears an old error as soon as the form changes', async () => {
+    const { user } = open(modelWithKey(), [
+      { __status: 422, detail: 'Not saved. Try again.' },
+      { __status: 422, detail: 'Not saved. Try again.' },
+    ]);
+    await user.type(await screen.findByLabelText(/^Model/), '-2');
+    await user.click(button('Save'));
+    await screen.findByRole('alert');
+    await user.type(screen.getByLabelText(/^Model/), '3');
+    expect(screen.queryByRole('alert')).toBeNull();
+    await user.click(button('Save'));
+    await screen.findByRole('alert');
+    await user.click(await screen.findByRole('button', { name: 'Remove key' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('moves focus back to an error that repeats word for word', async () => {
+    const same = { __status: 422, detail: 'Not saved. Try again.' };
+    const { user } = open(modelWithKey(), [same, same]);
+    await user.type(await screen.findByLabelText(/^Model/), '-2');
+    await user.click(button('Save'));
+    const first = await screen.findByRole('alert');
+    expect(document.activeElement).toBe(first.parentElement);
+    button('Save').focus();
+    await user.click(button('Save'));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('alert').parentElement),
+    );
+  });
+
+  it('says what is used when the key is a server secret, the server’s or none', async () => {
+    open(modelConnected());
+    expect(
+      await screen.findByText('Using the server secret NYCTR_MODEL_SECRET_MAIN.'),
+    ).toBeDefined();
+    cleanup();
+    open(modelFixture());
+    expect(await screen.findByText('No key is sent with requests to the model.')).toBeDefined();
   });
 });

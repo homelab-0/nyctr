@@ -145,6 +145,7 @@ export function ModelPanel() {
   };
   const edit = (change: Partial<Draft>) => {
     setDraft({ ...draft, ...change });
+    setError(null);
     setNote(null);
     setResult(null);
   };
@@ -249,7 +250,11 @@ export function ModelPanel() {
             setResult(null);
           }}
           replacing={replacing}
-          onReplacing={setReplacing}
+          onReplacing={(value) => {
+            setReplacing(value);
+            setError(null);
+          }}
+          secretName={now.secret_ref}
           draft={keyDraft}
           onDraft={setKeyDraft}
           offerServer={

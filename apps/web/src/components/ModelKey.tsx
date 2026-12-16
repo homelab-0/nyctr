@@ -51,6 +51,8 @@ interface Props {
   /** The name of a server secret, and the field that takes it. */
   reference: ReactNode;
   offerServer: boolean;
+  /** The name of the server secret in force, for the line that says what is used. */
+  secretName: string;
   /** The saved key belongs to the address it was saved for, and the address now differs. */
   moved: boolean;
   disabled: boolean;
@@ -167,6 +169,12 @@ export function ModelKeyFields(p: Props) {
           The saved key will be deleted when you save. Choose what to use instead, or save to use no
           key.
         </p>
+      )}
+      {p.choice === p.credential.source && p.choice === 'none' && (
+        <p className="tiny muted">No key is sent with requests to the model.</p>
+      )}
+      {p.choice === p.credential.source && p.choice === 'reference' && p.secretName && (
+        <p className="tiny muted">Using the server secret {p.secretName}.</p>
       )}
       {p.choice === 'reference' && p.reference}
       {p.choice === 'server' && (
