@@ -41,6 +41,24 @@ def test_begin_and_finish_publish_through_the_directory(tmp_path):
         secret_key.release_rotation()
 
 
+def test_begin_keeps_a_pair_that_is_already_there(tmp_path, monkeypatch):
+    """A second begin does not write a third key over a pair that is already in place."""
+    path = _plant(tmp_path, Fernet.generate_key() + b"\n")
+    secret_key.hold_for_rotation(path)
+    try:
+        secret_key.begin_rotation(path)
+        pair = path.read_bytes()
+
+        def refuse():
+            raise AssertionError("a third key")
+
+        monkeypatch.setattr(secret_key.Fernet, "generate_key", staticmethod(refuse))
+        secret_key.begin_rotation(path)
+        assert path.read_bytes() == pair
+    finally:
+        secret_key.release_rotation()
+
+
 def test_finish_leaves_a_newer_first_key_in_place(tmp_path):
     """Finishing publishes this rotation's key only when it is still the first line."""
     path = _plant(tmp_path, Fernet.generate_key() + b"\n")
