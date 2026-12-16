@@ -561,6 +561,72 @@
         "secrets"
       ]
     },
+    "secretKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "type": "string",
+              "maxLength": 253,
+              "minLength": 1,
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            }
+          ]
+        },
+        "key": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "existingSecret",
+        "key"
+      ]
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "existingClaim": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "type": "string",
+              "maxLength": 253,
+              "minLength": 1,
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            }
+          ]
+        },
+        "size": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti)$"
+        },
+        "storageClassName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+        }
+      },
+      "required": [
+        "enabled",
+        "existingClaim",
+        "size",
+        "storageClassName"
+      ]
+    },
     "demo": {
       "type": "object",
       "additionalProperties": false,
@@ -973,6 +1039,8 @@
     "providerWrites",
     "collection",
     "assistant",
+    "secretKey",
+    "persistence",
     "demo",
     "service",
     "serviceAccount",

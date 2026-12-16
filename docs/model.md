@@ -17,6 +17,14 @@ the endpoint refused (with the HTTP status), it could not be reached, something
 answered in the wrong shape, or no answer came in time. Nothing the endpoint
 said is repeated.
 
+The key can be typed in the card (**Type the key here**) or named as a server secret
+(**Use a server secret**). A typed key is stored encrypted, shown only as saved,
+never read back, and cleared from the page once saved. It needs the key that
+unlocks saved keys: see the [deploy README](../deploy/README.md#encryption-key).
+While that key is missing or does not match, the model is off and says why. It
+does not use the server's own key instead. After a lost key, **Forget saved
+keys** removes the saved value and the key is typed again.
+
 The server's own settings keep working. `NYCTR_AI_BASE_URL`, `NYCTR_AI_MODEL`
 and `NYCTR_AI_API_KEY` are the starting value; once an administrator saves in
 the console, the console's value is the one in force, and the card says which

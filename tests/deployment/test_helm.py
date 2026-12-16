@@ -448,6 +448,13 @@ def test_a_member_portal_address_adds_one_hostname_and_one_setting(helm_binary, 
     {"assistant": {"baseUrl": "http://gateway.ai.svc:4000/v1", "model": "m", "trace": "everything"}},
     {"assistant": {"hosts": ["llm.example.test:4000"]}},
     {"connectors": {"secrets": [{"envName": "NYCTR_MODE", "existingSecret": "secret", "key": "mode"}]}},
+    {"secretKey": {"existingSecret": "Not A Name"}},
+    {"secretKey": {"existingSecret": "nyctr-key", "key": "../secrets.key"}},
+    {"secretKey": {"existingSecret": "nyctr-key", "value": "inline-key-material"}},
+    {"persistence": {"existingClaim": "mine"}},  # a claim named while persistence is off
+    {"persistence": {"enabled": True, "size": "lots"}},
+    {"persistence": {"enabled": True, "storageClassName": "Not A Class"}},
+    {"persistence": {"enabled": True, "accessModes": ["ReadWriteMany"]}},
     {"connectors": {"secrets": [
         {"envName": "NYCTR_CONNECTOR_SECRET_HOME", "existingSecret": "one", "key": "key"},
         {"envName": "NYCTR_CONNECTOR_SECRET_HOME", "existingSecret": "two", "key": "key"},
@@ -477,6 +484,9 @@ def test_invalid_or_unsafe_live_configuration_fails_before_rendering(helm_binary
     {"assistant": {"baseUrl": "http://gateway.ai.svc:4000/v1", "model": "m"}},
     {"assistant": {"hosts": ["llm.example.test"]}},
     {"assistant": {"secrets": [{"envName": "NYCTR_MODEL_SECRET_MAIN", "existingSecret": "real", "key": "key"}]}},
+    {"secretKey": {"existingSecret": "nyctr-key"}},
+    {"persistence": {"enabled": True}},
+    {"persistence": {"existingClaim": "mine"}},
 ])
 def test_demo_cannot_be_accidentally_exposed_or_connected_to_live_providers(helm_binary, tmp_path, changes):
     """Keep known credentials on the explicit isolated path and require a single database choice."""
@@ -489,3 +499,78 @@ def test_unconfigured_defaults_do_not_create_a_deployment_or_credentials(helm_bi
     result = run_helm(helm_binary, tmp_path, {})
     assert result.returncode != 0
     assert "kind: Secret" not in result.stdout and "kind: Deployment" not in result.stdout
+
+
+def volume_named(manifests, name):
+    """Return one pod volume by name, or None when the pod has no such volume."""
+    volumes = manifests["Deployment"]["spec"]["template"]["spec"]["volumes"]
+    return next((row for row in volumes if row["name"] == name), None)
+
+
+def mount_named(manifests, name):
+    """Return one container mount by name, or None."""
+    return next((row for row in container(manifests)["volumeMounts"] if row["name"] == name), None)
+
+
+def test_with_no_key_secret_and_no_volume_typed_entry_stays_unavailable(helm_binary, tmp_path):
+    """The default is a plain refusal in the console, never a Secret the chart makes up."""
+    manifests = render(helm_binary, tmp_path, fixture("live-values.yaml"))
+    assert "NYCTR_SECRET_KEY_FILE" not in environment(manifests)
+    assert mount_named(manifests, "secret-key") is None and mount_named(manifests, "nyctr-data") is None
+    assert "Secret" not in manifests and "PersistentVolumeClaim" not in manifests
+    # A Secret made at render time would be replaced whenever the chart is applied again,
+    # which would quietly lock every saved key. Keep any Secret or lookup out of the templates.
+    for path in (CHART / "templates").iterdir():
+        text = path.read_text()
+        assert "lookup" not in text and "kind: Secret" not in text, path
+
+
+def test_a_key_secret_is_mounted_read_only_and_wins(helm_binary, tmp_path):
+    """The operator's key file is the one Nyctr is told to use, and it is never writable."""
+    values = merge(fixture("live-values.yaml"), {"secretKey": {"existingSecret": "nyctr-key", "key": "key.txt"}})
+    manifests = render(helm_binary, tmp_path, values)
+    assert environment(manifests)["NYCTR_SECRET_KEY_FILE"]["value"] == "/etc/nyctr/secret-key/secrets.key"
+    assert mount_named(manifests, "secret-key") == {
+        "name": "secret-key", "mountPath": "/etc/nyctr/secret-key", "readOnly": True}
+    assert volume_named(manifests, "secret-key")["secret"] == {
+        "secretName": "nyctr-key", "optional": True, "defaultMode": 0o440, "items": [{"key": "key.txt", "path": "secrets.key"}]}
+    # The secret is a single read-only file; it is not mixed into the place Nyctr writes.
+    assert mount_named(manifests, "nyctr-data") is None
+    assert "Secret" not in manifests and "PersistentVolumeClaim" not in manifests
+    assert container(manifests)["securityContext"]["readOnlyRootFilesystem"] is True
+
+
+def test_persistence_makes_a_kept_claim_at_the_data_directory(helm_binary, tmp_path):
+    """A claim holds the key Nyctr makes, survives the release, and is mounted where the image looks."""
+    values = merge(fixture("live-values.yaml"), {"persistence": {
+        "enabled": True, "size": "128Mi", "storageClassName": "fast"}})
+    manifests = render(helm_binary, tmp_path, values)
+    claim = manifests["PersistentVolumeClaim"]
+    assert claim["metadata"]["name"] == "nyctr-data"
+    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    assert claim["spec"] == {"accessModes": ["ReadWriteOnce"], "storageClassName": "fast",
+                             "resources": {"requests": {"storage": "128Mi"}}}
+    assert mount_named(manifests, "nyctr-data") == {"name": "nyctr-data", "mountPath": "/var/lib/nyctr"}
+    assert volume_named(manifests, "nyctr-data")["persistentVolumeClaim"] == {"claimName": "nyctr-data"}
+    assert "NYCTR_SECRET_KEY_FILE" not in environment(manifests)
+    # A claim arrives owned by root, so Nyctr is told to make its own private folder inside it.
+    assert environment(manifests)["NYCTR_DATA_DIR"]["value"] == "/var/lib/nyctr/data"
+    assert "NYCTR_DATA_DIR" not in environment(render(helm_binary, tmp_path, fixture("live-values.yaml")))
+
+
+def test_an_existing_claim_is_used_and_not_made_again(helm_binary, tmp_path):
+    """Naming a claim mounts it and leaves its creation and removal to its owner."""
+    values = merge(fixture("live-values.yaml"), {"persistence": {"enabled": True, "existingClaim": "mine"}})
+    manifests = render(helm_binary, tmp_path, values)
+    assert "PersistentVolumeClaim" not in manifests
+    assert volume_named(manifests, "nyctr-data")["persistentVolumeClaim"] == {"claimName": "mine"}
+    assert environment(manifests)["NYCTR_DATA_DIR"]["value"] == "/var/lib/nyctr/data"
+
+
+def test_a_key_secret_and_a_claim_can_be_used_together(helm_binary, tmp_path):
+    """The Secret wins for the key; the claim still backs the data directory."""
+    values = merge(fixture("live-values.yaml"), {
+        "secretKey": {"existingSecret": "nyctr-key"}, "persistence": {"enabled": True}})
+    manifests = render(helm_binary, tmp_path, values)
+    assert environment(manifests)["NYCTR_SECRET_KEY_FILE"]["value"].startswith("/etc/nyctr/secret-key/")
+    assert mount_named(manifests, "nyctr-data")["mountPath"] == "/var/lib/nyctr"

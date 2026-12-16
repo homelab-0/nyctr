@@ -36,6 +36,15 @@ services:
       NYCTR_AI_TRACE: ${NYCTR_AI_TRACE:-off}
       NYCTR_MODEL_HOSTS: ${NYCTR_MODEL_HOSTS:-}
       NYCTR_MODEL_SECRET_MAIN: ${NYCTR_MODEL_SECRET_MAIN:-}
+      # To use a key file you provide instead, mount it read-only and set
+      # NYCTR_SECRET_KEY_FILE to its path. That file wins and Nyctr never writes it.
+      NYCTR_SECRET_KEY_FILE: ${NYCTR_SECRET_KEY_FILE:-}
+    volumes:
+      # The key Nyctr makes for keys typed in the console. Back it up on the same
+      # schedule as the database (live-data), but store it apart from it: a
+      # database backup without this key cannot open the keys typed in the console.
+      # Do not delete this volume while saved keys exist.
+      - nyctr-data:/var/lib/nyctr
   database:
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
@@ -43,3 +52,7 @@ services:
       - live-data:/var/lib/postgresql/data
 volumes:
   live-data:
+  # Holds only the key. A separate volume from live-data, so each can be backed
+  # up and stored on its own. Both live under Docker's volume folder, so a copy
+  # of that whole folder, or `docker compose down -v`, takes both.
+  nyctr-data:

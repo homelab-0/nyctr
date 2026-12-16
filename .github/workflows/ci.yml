@@ -113,6 +113,15 @@ jobs:
         run: |
           docker compose restart nyctr
           python3 scripts/smoke.py --verify-persistence
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Keep the key for typed keys through replacement, loss and restore
+        run: |
+          python -m venv "$RUNNER_TEMP/lifecycle"
+          "$RUNNER_TEMP/lifecycle/bin/python" -m pip install --require-hashes -r services/api/requirements-dev.lock
+          NYCTR_DOCKER_LIFECYCLE=1 NYCTR_LIFECYCLE_IMAGE=nyctr:local \
+            "$RUNNER_TEMP/lifecycle/bin/python" -m pytest tests/deployment/test_docker_lifecycle.py -q
       - name: Container diagnostics
         if: failure()
         run: docker compose logs --no-color --tail=150

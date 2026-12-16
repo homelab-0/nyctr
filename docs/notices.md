@@ -27,6 +27,8 @@ The hex is HMAC-SHA-256 of the raw body, prefixed by the seconds and a dot: the 
 
 To verify, split `t` and `v1`, compute that HMAC, and compare the hex in constant time. Also check that `t` is recent. A changed body or a changed `t` does not match. The same notice id means the same notice; a repeat can be dropped.
 
+A secret can be typed in Setup or named as a server secret. A typed one is stored encrypted and, if the key that unlocks it is missing, notices are held and not sent unsigned ([deploy README](../deploy/README.md#encryption-key)).
+
 With no secret the notice is sent unsigned, and Setup says so. If the named secret is missing, nothing is sent.
 
 Nyctr tries at once, then after 1, 5, 15 and 60 minutes. A 2xx is delivered. A 4xx other than 408 and 429 is not tried again. Any failure spends a try. Giving up is shown on the attention list, and so is a named secret that cannot be used. One running copy does not send a notice another copy is already sending. If a copy stops during a send, another copy sends that notice once the claim is a minute old. The same notice id is sent again, so the receiver can drop the repeat. A test from Setup sends a notice of the kind `test`.

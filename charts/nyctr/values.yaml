@@ -125,6 +125,28 @@ assistant:
   hosts: []
   secrets: []
 
+# Where typed keys are unlocked from. Set neither and typed entry stays
+# unavailable: the console says Nyctr has nowhere lasting to keep its key, and
+# keys that name a server secret keep working. The chart never makes a Secret
+# for you: a generated one would be replaced on every render by a tool that
+# applies the chart again, and that would silently lock every saved key.
+secretKey:
+  # Existing Secret in this namespace holding a key file you made (one to three
+  # lines, see the deploy README). It is mounted read-only and wins over any key
+  # Nyctr made itself. You rotate it; Nyctr never writes it.
+  existingSecret: ""
+  key: secrets.key
+
+# A volume for /var/lib/nyctr, so a key Nyctr makes itself survives a new pod.
+# Back it up with the database, and store it apart from the database backup.
+# Not for demo mode.
+persistence:
+  enabled: false
+  # Use a claim you already made instead of having the chart make one.
+  existingClaim: ""
+  size: 64Mi
+  storageClassName: ""
+
 demo:
   allowKnownCredentials: false
   # Optional isolated demo only. Data is lost when the pod is replaced.

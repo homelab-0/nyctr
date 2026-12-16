@@ -19,20 +19,80 @@ of the workflow does not imply that a public release image already exists.
 
 ## Encryption key
 
-The image includes a helper for a Fernet key file. Typing keys into the console
-is not available yet, and serving requests does not read or create a key file.
-Installations that keep using server secret references need no key file and no
-extra volume.
+An administrator can type a key into the console for a source, the model or a
+notice signature. Nyctr stores it encrypted in the database. The key that
+unlocks it is a separate file, so the database alone is not enough to read what
+was typed. Installations that keep naming server secrets (`NYCTR_CONNECTOR_SECRET_*`,
+`NYCTR_MODEL_SECRET_*`, `NYCTR_NOTICE_SECRET_*`) need no key file and no extra
+volume, and nothing here changes for them.
 
-The image creates `/var/lib/nyctr` with mode 0700, owned by UID/GID 10001. It
-sets `NYCTR_DATA_DIR=/var/lib/nyctr` and `NYCTR_DATA_DIR_MOUNTED=true`.
+### Where the key comes from
 
-`NYCTR_SECRET_KEY_FILE` is an optional absolute path to a key file you provide,
-for example from a mounted Secret. When it is set, that file is the only one
-used. The running application never creates, replaces or writes it.
+There are two choices. The first one that applies is used.
 
-To prepare one, build the image and initialize a new volume once. The command
-runs as UID/GID 10001 and prints no key:
+1. **A key file you provide.** Set `NYCTR_SECRET_KEY_FILE` to its absolute path,
+   for example a mounted Secret. It wins over everything else. Nyctr never
+   creates, replaces or writes it, and never falls back to another key if it
+   cannot be read. You rotate it yourself.
+2. **A key Nyctr makes.** On its first start with no saved keys, Nyctr makes a
+   key at `<NYCTR_DATA_DIR>/keys/secrets.key`. The image sets
+   `NYCTR_DATA_DIR=/var/lib/nyctr` and `NYCTR_DATA_DIR_MOUNTED=true`, so Nyctr
+   makes the key only when `/var/lib/nyctr` is a volume of its own. The image
+   creates that directory with mode 0700 for UID/GID 10001.
+
+With neither, typing keys in the console stays unavailable and the console says
+so: "Nyctr has nowhere lasting to keep its key. Mount a volume at /var/lib/nyctr,
+or provide a key file." Everything else works.
+
+The production Compose file mounts a named volume, `nyctr-data`, at
+`/var/lib/nyctr`. It is separate from `live-data`, which holds the database. To
+use a key file you provide, add a read-only mount and set `NYCTR_SECRET_KEY_FILE`
+to its path:
+
+```yaml
+services:
+  nyctr:
+    environment:
+      NYCTR_SECRET_KEY_FILE: /etc/nyctr/keys/secrets.key
+    volumes:
+      - ./keys:/etc/nyctr/keys:ro
+```
+
+Mount the folder that holds the file, not the file itself. A single-file mount
+keeps pointing at the old file when you replace it, so a new key would not be
+seen until the container is recreated.
+
+The file must belong to UID 10001 with mode 0600 (or 0400), or to root with group
+10001 and mode 0440 (how a Kubernetes Secret is mounted). A file that belongs to
+your own host user is refused, and the saved keys show as locked.
+
+On Kubernetes, use `secretKey.existingSecret` or `persistence.enabled`; see the
+[chart README](../charts/nyctr/README.md#keys-typed-in-the-console).
+
+### What the console says at start
+
+Starting never fails because of the key. Sources, the model and notices that use
+a typed key stop and say why. Nothing is sent without its key, and a source that
+cannot be read stops collecting.
+
+| What Nyctr finds | What happens |
+| --- | --- |
+| Demo mode | Nothing is read or made. Typing keys is off |
+| A key file you provide, readable | Ready. The card says the key comes from the server |
+| A key file you provide, unreadable or wrong | Locked. Nyctr does not make another key |
+| A key Nyctr made, matching the database | Ready |
+| A key that does not open what is saved | Locked: restore the matching file, or remove the saved keys and type them again |
+| No key and no saved keys | Nyctr makes one, and asks you to back it up |
+| No key but saved keys exist | Locked. Nyctr never makes a key over saved ones. Restore it from your backup |
+| No lasting directory, or not a volume of its own | Typing keys is unavailable; server secrets still work |
+
+The key file is read again on each use, so restoring a missing file works at the
+next use without a restart. A key is only ever made at start.
+
+### Making your own key file
+
+To prepare a file, initialize it once on a new volume. The command runs as
+UID/GID 10001 and prints no key:
 
 ```sh
 docker build -t nyctr:dev .
@@ -42,51 +102,91 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
   --entrypoint python nyctr:dev -m nyctr.secret_key init /var/lib/nyctr/secrets.key
 ```
 
-Initialization requires an existing private directory, creates a 0600 file and
-syncs the file and directory. It refuses every existing path, including a damaged
-or partial file, and leaves a partial file where it is.
+It needs an existing private directory, writes a 0600 file and syncs the file and
+directory. It refuses any existing path, including a damaged or partial file.
+Mount that volume read-only and set `NYCTR_SECRET_KEY_FILE` to the file.
 
-When `NYCTR_SECRET_KEY_FILE` is empty, a created key is kept at
-`<NYCTR_DATA_DIR>/keys/secrets.key`. Outside the image, `NYCTR_DATA_DIR` is the
-SQLite file's directory, or empty when the database is not a file.
-`NYCTR_DATA_DIR_MOUNTED` defaults to false outside the image. Creation is refused
-when saved secrets already exist, when the directory is not writable, and when
-`NYCTR_DATA_DIR_MOUNTED` is true unless the directory is a durable mount: a
-different device from `/`, and not tmpfs or ramfs. If that mount table cannot be
-read, no key is created. Do not mount tmpfs, ramfs or a Kubernetes emptyDir at
-`/var/lib/nyctr`. Those disappear when the container or pod is recreated, and a
-tmpfs or ramfs is refused even when UID 10001 can write it. A read-only root with
-no volume there gets no key. Two processes end up with one file. A second process
-waits until that file is finished, and both read it. Only the process that wrote
-it asks for a backup. A damaged file is never overwritten.
+A key file holds one to three distinct generated keys, one per line. The first
+encrypts and all of them decrypt. The file must be a regular file owned by the
+process or root, with no world access and no group or other write. Operator
+projected symlinks work; keep their directory away from untrusted writers. Do
+not put the key in the image, the database, the container's writable layer or
+`/tmp`, and do not mount tmpfs, ramfs or an emptyDir at `/var/lib/nyctr`, which
+disappear when the container is replaced. Nyctr refuses to make a key in most of
+these places, but cannot always tell a disk-backed emptyDir from a lasting
+volume, so do not rely on the refusal.
 
-For later runtime use of a file you prepared, mount that volume read-only and set
-`NYCTR_SECRET_KEY_FILE=/var/lib/nyctr/secrets.key`. Do not put the key in the
-image, the database, the container writable layer or `/tmp`. A standalone
-`docker run` needs the same explicit volume. Removing a container keeps a named
-volume; removing the volume destroys it. A new named volume keeps the image
-directory's mode 0700 and UID/GID 10001. A bind directory must already belong to
-UID/GID 10001 with mode 0700.
+### Back up as a pair, store apart
 
-Key files contain one to three distinct generated Fernet keys, one per line,
-with an optional final newline. The first encrypts; all can decrypt. Reads are
-fresh on each operation and require a regular file owned by the process or root,
-without world access or group/other write permission. Group read requires the
-process to belong to that group. Operator-controlled projected symlinks work;
-keep their directory protected from untrusted writers. POSIX file permissions
-are required; mounts that do not preserve them have not been validated.
+The key and the database are a pair. Neither is any use without the other. Back
+them up on the same schedule, and **store them apart**: separate volumes, and
+separate backups or a password manager. Then a stolen database backup holds no
+usable keys. Keep old backups of the key as long as you keep the database backups
+they open.
 
-Back up the key volume separately from the database, with separate access
-controls. Lost encryption keys cannot decrypt existing ciphertext. To rotate
-while credential writers exist, stop new credential writes and wait for all
-in-flight writers to finish before installing the new primary key. Keep writers
-stopped while installing the new key first in the ring with old keys retained,
-reencrypting retained ciphertext, verifying it, and removing old keys from the
-live file. Resume writers only after rotation is complete. Keep the old keys
-for older backups.
-Replace keyring files atomically; do not edit a live file in place. There is no
-API rotation operation in this storage helper. Anyone controlling the host or
-API process can read these keys; encryption protects against database-only theft.
+To back up: take the key file backup first, then the database backup. Do not
+make a new key or re-encrypt until both have finished. Rotating the key replaces
+the old one, so after any rotation take a new key backup straight away. A
+database backup made before the rotation needs the old key.
+
+**If the key is lost, every typed key is gone for good.** Nyctr keeps running.
+Sources, the model and notices that used a typed key then need it typed again,
+after an administrator chooses **Forget saved keys** (below). Server secrets are
+unaffected.
+
+Encryption protects against theft of the database alone. Anyone who controls the
+host, the volumes or the Nyctr process can read both the key and what it opens.
+
+### Rotating the key
+
+- **A key Nyctr made.** An administrator chooses **Make a new key** on the Saved
+  keys card. Nyctr writes the new key beside the old one, re-encrypts every saved
+  key in one step, and only then drops the old one. A stop at any point leaves a
+  file that still opens what is saved. Take a fresh backup of the key afterwards.
+- **A key file you provide.** Nyctr does not write it. Provide a file with the new
+  key first and the old one second, choose **Re-encrypt saved keys**, then provide
+  a file with only the new key. Re-encrypt holds saving back first. A save
+  already under way finishes first and is re-encrypted with the rest. A save
+  that arrives meanwhile is refused with "Nyctr is still writing its key", saves
+  nothing, and works once Re-encrypt is done. If Nyctr cannot open the key folder,
+  Re-encrypt changes nothing and the card says the saved keys are locked.
+
+### Losing the key
+
+If the key volume was replaced with an empty one, Forget is refused with the
+locked sentence, because Nyctr cannot open a `keys` folder that is not there.
+Make the folder first: `keys` inside the data directory (`/var/lib/nyctr`, or
+`/var/lib/nyctr/data` with the chart), owned by UID 10001 with mode 0700. Then
+Forget works.
+
+Choose **Forget saved keys** on the card and type the word `forget`. It removes
+every saved key and its check in one step, and is recorded in the activity record
+without any key. Affected sources, the model and notices then ask for their key
+to be typed again, and on the next start Nyctr makes a new key. With a key file
+you provide, that file is used again instead; give a new one if it was lost.
+
+If the old file can still be read, Nyctr keeps it: it renames it to
+`secrets.key.forgotten-<UTC time>` with mode 0600 in the same directory, so a key
+restored from the wrong backup is not lost. This applies only to a key Nyctr
+made. A key file you provide is left in place and never renamed, so keep your own
+copy of it. The activity record notes that the
+file was set aside. A damaged file is never overwritten;
+move it away yourself first. Delete the renamed file once you no longer need it.
+
+### Containers and tests
+
+A standalone `docker run` needs the same explicit volume. Removing a container
+keeps a named volume; removing the volume deletes the key. A new named volume
+keeps the image directory's mode and owner. A bind directory must already belong
+to UID/GID 10001 with mode 0700.
+
+An opt-in test runs the real image as UID 10001 with a read-only root. It makes a
+key, replaces the container, loses the key volume, restores it, kills the process
+during startup, and starts with a key file provided. All values are made up:
+
+```sh
+NYCTR_DOCKER_LIFECYCLE=1 python -m pytest tests/deployment/test_docker_lifecycle.py
+```
 
 ## Local demo
 
@@ -102,7 +202,9 @@ demo service public or attach real provider secrets to it.
 ## Live Compose configuration
 
 Use `.env.production.example` and the production override shown in the README.
-The override uses a separate named database volume. The app also records its
+The override uses a separate named database volume, and a second named volume,
+`nyctr-data`, for the key that unlocks typed keys. Back up both, and store them
+apart (see Encryption key above). The app also records its
 database mode and rejects cross-mode reuse. Keep the PostgreSQL password
 URL-safe, because it is interpolated into the connection URI; hexadecimal
 random output is suitable. Do not change a database volume's initial password
