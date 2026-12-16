@@ -1446,6 +1446,14 @@ describe('typing a source key', () => {
     expect(screen.queryByText(/Key saved/)).toBeNull();
   });
 
+  it('never shows the id of whoever saved the key', async () => {
+    await openIntegrations({
+      source: { ...typed, credential: { ...typed.credential!, saved_by: 'u-9f3a-other' } },
+    });
+    expect(screen.getByText(/Saved 3 Nov 2026 by another administrator/)).toBeDefined();
+    expect(document.body.innerHTML).not.toContain('u-9f3a-other');
+  });
+
   it('puts the key field next in the keyboard order after the choice', async () => {
     const { dialog, interaction } = await openCreate();
     const radio = within(dialog).getByRole('radio', { name: 'Type the key' });

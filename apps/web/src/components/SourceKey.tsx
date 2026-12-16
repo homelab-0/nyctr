@@ -19,7 +19,7 @@ const when = (value: string | null) =>
 export function KeyChip({ credential }: { credential?: SourceCredential }) {
   const { user } = useAuth();
   if (!credential?.saved) return null;
-  const by = credential.saved_by === user?.id ? 'you' : credential.saved_by || 'someone';
+  const by = credential.saved_by === user?.id ? 'you' : 'another administrator';
   return (
     <div className={`key-chip${credential.problem ? ' problem' : ''}`}>
       <span className="key-chip-head">
