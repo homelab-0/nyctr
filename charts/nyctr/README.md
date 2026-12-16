@@ -336,11 +336,27 @@ root and writable by that group, and Nyctr will not keep a key in a directory
 it does not own and others can write to. So with `persistence.enabled` the chart
 sets `NYCTR_DATA_DIR=/var/lib/nyctr/data`, and Nyctr makes that folder inside the
 volume itself, private to UID 10001. The key is then at
-`/var/lib/nyctr/data/keys/secrets.key`. Back up the whole volume. The storage
-class must apply `fsGroup`; if it does not, the volume is not writable, and the
-console says Nyctr has nowhere lasting to keep its key. Do not run the pod as
-root to get around that. The container test covers a volume handed over this
-way, but this chart has not been run against a real PersistentVolume.
+`/var/lib/nyctr/data/keys/secrets.key`. Back up the whole volume.
+
+If the storage neither applies `fsGroup` nor lets UID 10001 write, Nyctr has
+nowhere lasting to keep its key and the console says so. Do not run the pod as
+root to get around that. The container test covers a volume handed over owned by
+root and writable by the group. The chart ran on a local-path volume in a kind
+cluster, not on a storage class that applies `fsGroup`.
+
+**After restoring the volume.** The chart sets `fsGroupChangePolicy:
+OnRootMismatch`, so Kubernetes does not rewrite permissions on an ordinary
+restart. It does walk the whole volume when the volume's root does not match, as
+with a volume restored from a backup or copied to a new claim. That walk adds
+group write to the key file, and Nyctr refuses a key file the group can write, so
+the console shows the saved keys as locked ("Nyctr's key file can't be read").
+Before starting the pod, set `data` and `keys` to mode 0700 and `secrets.key` to
+0600, all owned by UID 10001, and the saved keys open again.
+
+A key Secret that is missing, or lacks the named entry, does not stop the pod:
+the console starts and shows the saved keys as locked, with the sentence for a
+key file the server provides that can't be read. Add the Secret and the next use
+picks it up.
 
 With neither set, typing keys stays unavailable, and the console says Nyctr has
 nowhere lasting to keep its key. Keys that name a server secret keep working. The

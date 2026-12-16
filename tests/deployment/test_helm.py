@@ -533,7 +533,7 @@ def test_a_key_secret_is_mounted_read_only_and_wins(helm_binary, tmp_path):
     assert mount_named(manifests, "secret-key") == {
         "name": "secret-key", "mountPath": "/etc/nyctr/secret-key", "readOnly": True}
     assert volume_named(manifests, "secret-key")["secret"] == {
-        "secretName": "nyctr-key", "defaultMode": 0o440, "items": [{"key": "key.txt", "path": "secrets.key"}]}
+        "secretName": "nyctr-key", "optional": True, "defaultMode": 0o440, "items": [{"key": "key.txt", "path": "secrets.key"}]}
     # The secret is a single read-only file; it is not mixed into the place Nyctr writes.
     assert mount_named(manifests, "nyctr-data") is None
     assert "Secret" not in manifests and "PersistentVolumeClaim" not in manifests

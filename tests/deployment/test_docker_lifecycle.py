@@ -48,6 +48,7 @@ class Rig:
 
     def __init__(self, image):
         self.image, self.tag = image, uuid.uuid4().hex[:8]
+        self.volumes = []
         self.database = self.volume("db")
         self.keys = self.volume("keys")
         self.running = []
@@ -56,6 +57,7 @@ class Rig:
     def volume(self, role):
         name = f"nyctr-lifecycle-{self.tag}-{role}"
         docker("volume", "create", name)
+        self.volumes.append(name)
         return name
 
     def chown(self, volume, path):
@@ -94,7 +96,8 @@ class Rig:
     def remove(self):
         for name in self.running:
             docker("rm", "-f", name, check=False)
-        docker("volume", "rm", "-f", self.database, check=False)
+        for name in self.volumes:
+            docker("volume", "rm", "-f", name, check=False)
 
 
 def free_port():
@@ -172,7 +175,6 @@ def rig(image):
         yield made
     finally:
         made.remove()
-        docker("volume", "rm", "-f", made.keys, check=False)
 
 
 def test_the_key_is_made_kept_lost_and_restored(rig):
@@ -203,7 +205,8 @@ def test_the_key_is_made_kept_lost_and_restored(rig):
     third = rig.start(empty).wait()
     status = third.keys()
     assert (status["state"], status["count"]) == ("locked", 1)
-    assert "missing" in status["message"] or "Restore" in status["message"]
+    assert status["message"] == ("The key that unlocks saved keys is missing. "
+                                 "Restore it from your backup. Nothing was sent.")
     assert rig.fingerprint(empty) == "none", "a locked store never makes a replacement key"
     shown = third.call("/api/model")
     assert shown[0] == 200 and shown[1]["problem"], "the model says why it is off"
@@ -214,15 +217,24 @@ def test_the_key_is_made_kept_lost_and_restored(rig):
     status = fourth.keys()
     assert (status["state"], status["count"]) == ("ready", 1)
     assert rig.fingerprint(rig.keys) == made
-    # With the key back, a source or model that names a server secret works as it always did.
-    revision = fourth.call("/api/model")[1]["credential"]["revision"]
-    switched, body = fourth.model(secret_ref="NYCTR_MODEL_SECRET_MAIN", credential="reference",
-                                  key_action="remove", expected_secret_revision=revision)
-    assert switched == 200 and body["key"] == "reference" and fourth.keys()["count"] == 0
-    docker("volume", "rm", "-f", empty, check=False)
+
+    # Lose it again. While the store is locked, a model that names a server secret still
+    # works, and choosing it drops the saved key that can no longer be opened.
+    docker("rm", "-f", fourth.name)
+    fifth = rig.start(rig.volume("empty-again")).wait()
+    assert fifth.keys()["state"] == "locked"
+    revision = fifth.call("/api/model")[1]["credential"]["revision"]
+    switched, body = fifth.model(secret_ref="NYCTR_MODEL_SECRET_MAIN", credential="reference",
+                                 key_action="remove", expected_secret_revision=revision)
+    assert switched == 200 and body["key"] == "reference" and not body["problem"]
 
 
-def test_a_process_killed_during_startup_never_leaves_two_keys_or_a_repaired_one(rig):
+def test_starts_that_are_killed_leave_at_most_one_untouched_key_file(rig):
+    """Kills land at fixed delays, so they seldom fall inside the few microseconds of a write.
+
+    This shows that repeated killed starts leave no stray file and never rewrite a file they
+    left. It does not show what an interrupted write does; the unit tests stop inside it.
+    """
     # Build the database first, with a throwaway key volume, so that what is killed is the
     # making of the key and not the building of a new database.
     scratch = rig.volume("scratch")
@@ -256,22 +268,31 @@ def test_a_process_killed_during_startup_never_leaves_two_keys_or_a_repaired_one
 
 
 def test_a_key_file_the_operator_provides_wins_and_is_never_written(rig):
+    """The file is root:10001 0440 behind a symlink, the way a mounted Secret arrives."""
     provided = rig.volume("provided")
     rig.chown(provided, "/k")
     docker("run", "--rm", "-u", "0", "--entrypoint", "chmod", "-v", f"{provided}:/k", rig.image, "0700", "/k")
     docker("run", "--rm", "--read-only", "--entrypoint", "python", "-v", f"{provided}:/k", rig.image,
            "-m", "nyctr.secret_key", "init", "/k/secrets.key")
-    before = rig.files(provided, "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('/k/secrets.key').read_bytes()).hexdigest()[:16])")
+    docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{provided}:/k", rig.image, "-c",
+           "mkdir /k/..data && mv /k/secrets.key /k/..data/secrets.key && chown 0:10001 /k/..data/secrets.key"
+           " && chmod 0440 /k/..data/secrets.key && ln -s ..data/secrets.key /k/secrets.key")
+    digest = ("import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('/k/secrets.key').read_bytes())"
+              ".hexdigest()[:16])")
+    before = rig.files(provided, digest)
     console = rig.start(rig.keys, extra=("-v", f"{provided}:/etc/nyctr/provided:ro",
                                          "-e", "NYCTR_SECRET_KEY_FILE=/etc/nyctr/provided/secrets.key")).wait()
     status = console.keys()
     assert (status["state"], status["source"]) == ("ready", "server")
     assert console.model(api_key=TYPED)[0] == 200
-    after = rig.files(provided, "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('/k/secrets.key').read_bytes()).hexdigest()[:16])")
-    assert after == before
+    assert rig.files(provided, digest) == before
     assert rig.fingerprint(rig.keys) == "none", "Nyctr makes no key of its own beside the one it was given"
-    docker("rm", "-f", console.name)
-    docker("volume", "rm", "-f", provided, check=False)
+
+
+def as_root(rig, folder, script, check=True):
+    """Run a shell script as root over a host folder standing in for a cluster volume."""
+    docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{folder}:/v", rig.image, "-c", script,
+           check=check)
 
 
 def test_a_volume_handed_over_with_group_ownership_only_still_holds_the_key(rig, tmp_path):
@@ -283,17 +304,46 @@ def test_a_volume_handed_over_with_group_ownership_only_still_holds_the_key(rig,
     """
     handed = tmp_path / "handed"
     handed.mkdir()
+    data = ("-e", "NYCTR_DATA_DIR=/var/lib/nyctr/data")
     try:
-        docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{handed}:/v", rig.image, "-c",
-               "chown 0:10001 /v && chmod 2775 /v")
+        as_root(rig, handed, "chown 0:10001 /v && chmod 2775 /v")
         # With the data directory at the mount itself, Nyctr refuses to keep a key there.
         bare = rig.start(handed).wait()
         assert bare.keys()["state"] == "unavailable"
         docker("rm", "-f", bare.name)
-        console = rig.start(handed, extra=("-e", "NYCTR_DATA_DIR=/var/lib/nyctr/data")).wait()
+        console = rig.start(handed, extra=data).wait()
         assert console.keys()["state"] == "ready"
         assert console.model(api_key=TYPED)[0] == 200
         docker("rm", "-f", console.name)
+        # A restart on the same folder reads the key and makes no second one.
+        again = rig.start(handed, extra=data).wait()
+        assert (again.keys()["state"], again.keys()["count"]) == ("ready", 1)
+        docker("rm", "-f", again.name)
     finally:
-        docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{handed}:/v", rig.image, "-c",
-               "rm -rf /v/data /v/keys", check=False)
+        as_root(rig, handed, "rm -rf /v/data /v/keys", check=False)
+
+
+def test_a_permission_walk_over_a_restored_volume_locks_the_key_until_it_is_set_back(rig, tmp_path):
+    """The chart README says what to do after Kubernetes rewrites permissions on a restored volume."""
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    data = ("-e", "NYCTR_DATA_DIR=/var/lib/nyctr/data")
+    try:
+        as_root(rig, restored, "chown 0:10001 /v && chmod 2775 /v")
+        first = rig.start(restored, extra=data).wait().sign_in()
+        assert first.model(api_key=TYPED)[0] == 200
+        docker("rm", "-f", first.name)
+        # What the kubelet does to every file and folder when the volume's root does not match.
+        as_root(rig, restored, "find /v -type d -exec chmod 2770 {} + && find /v -type f -exec chmod 0660 {} +")
+        walked = rig.start(restored, extra=data).wait()
+        status = walked.keys()
+        assert (status["state"], status["count"]) == ("locked", 1)
+        docker("rm", "-f", walked.name)
+        # The README's cure: folders 0700, the key 0600, all owned by 10001.
+        as_root(rig, restored, "chown -R 10001:10001 /v/data && chmod 0700 /v/data /v/data/keys"
+                               " && chmod 0600 /v/data/keys/secrets.key")
+        cured = rig.start(restored, extra=data).wait()
+        status = cured.keys()
+        assert (status["state"], status["count"]) == ("ready", 1)
+    finally:
+        as_root(rig, restored, "rm -rf /v/data /v/keys", check=False)

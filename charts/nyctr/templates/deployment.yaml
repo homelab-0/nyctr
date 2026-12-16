@@ -237,6 +237,9 @@ spec:
         - name: secret-key
           secret:
             secretName: {{ .Values.secretKey.existingSecret | quote }}
+            # A missing Secret leaves an empty folder, so the console starts and
+            # says the key file can't be read, instead of the pod never starting.
+            optional: true
             # Group read for the pod's group; nothing for anyone else.
             defaultMode: 0440
             items:

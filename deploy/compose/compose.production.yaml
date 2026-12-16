@@ -52,6 +52,7 @@ services:
       - live-data:/var/lib/postgresql/data
 volumes:
   live-data:
-  # Holds only the key. Kept apart from live-data so the two are never lost,
-  # copied or backed up as one thing by accident.
+  # Holds only the key. A separate volume from live-data, so each can be backed
+  # up and stored on its own. Both live under Docker's volume folder, so a copy
+  # of that whole folder, or `docker compose down -v`, takes both.
   nyctr-data:

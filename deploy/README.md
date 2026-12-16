@@ -58,6 +58,10 @@ services:
       - ./secrets.key:/etc/nyctr/secrets.key:ro
 ```
 
+The file must belong to UID 10001 with mode 0600 (or 0400), or to root with group
+10001 and mode 0440 (how a Kubernetes Secret is mounted). A file that belongs to
+your own host user is refused, and the saved keys show as locked.
+
 On Kubernetes, use `secretKey.existingSecret` or `persistence.enabled`; see the
 [chart README](../charts/nyctr/README.md#keys-typed-in-the-console).
 
@@ -137,7 +141,8 @@ host, the volumes or the Nyctr process can read both the key and what it opens.
 Choose **Forget saved keys** on the card and type the word `forget`. It removes
 every saved key and its check in one step, and is recorded in the activity record
 without any key. Affected sources, the model and notices then ask for their key
-to be typed again, and on the next start Nyctr makes a new key.
+to be typed again, and on the next start Nyctr makes a new key. With a key file
+you provide, that file is used again instead; give a new one if it was lost.
 
 If the old file can still be read, Nyctr keeps it: it renames it to
 `secrets.key.forgotten-<UTC time>` with mode 0600 in the same directory, so a key
