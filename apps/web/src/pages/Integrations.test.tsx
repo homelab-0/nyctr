@@ -1382,6 +1382,49 @@ describe('typing a source key', () => {
     expect(JSON.parse(String(puts[1][1]?.body)).expected_secret_revision).toBe('rev-2');
   });
 
+  it('keeps the form open and says so when the reload after a 409 fails', async () => {
+    const { dialog, fetchMock, interaction } = await openEdit(typed, async () =>
+      jsonResponse({ detail: 'Someone else saved this first. Reload and try again.' }, 409),
+    );
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) =>
+      String(input) === '/api/integrations' && !options?.method
+        ? jsonResponse({ detail: 'Down' }, 500)
+        : original(input, options),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    await interaction.type(within(dialog).getByLabelText(/^New key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    expect((await within(dialog).findByRole('alert')).textContent).toMatch(/could not be loaded/);
+    expect(screen.getByRole('dialog', { name: 'Edit source' })).toBe(dialog);
+    expect(within(dialog).queryByLabelText(/^New key/)).not.toBeNull();
+    expect(within(dialog).getByLabelText(/^New key/)).toHaveProperty('value', '');
+  });
+
+  it('does not let a late 409 from a closed form replace the form that is open now', async () => {
+    const late = deferredResponse();
+    const other: Integration = { ...typed, id: 'other', name: 'Other DNS' };
+    const opened = await openIntegrations({
+      source: typed,
+      others: [other],
+      save: () => late.promise,
+    });
+    await opened.interaction.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+    let dialog = await screen.findByRole('dialog', { name: 'Edit source' });
+    await opened.interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    await opened.interaction.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await opened.interaction.click(screen.getAllByRole('button', { name: 'Edit' })[1]);
+    dialog = await screen.findByRole('dialog', { name: 'Edit source' });
+    await opened.interaction.type(within(dialog).getByLabelText(/^Connection name/), ' draft');
+    late.resolve(jsonResponse({ detail: 'Someone else saved this first.' }, 409));
+    await new Promise((done) => setTimeout(done, 50));
+    expect(within(dialog).getByLabelText(/^Connection name/)).toHaveProperty(
+      'value',
+      'Other DNS draft',
+    );
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
   it('shows the saved, problem and server states on the card', async () => {
     await openIntegrations({ source: typed });
     expect(screen.getByText('Key saved')).toBeDefined();

@@ -91,7 +91,7 @@ function AddIntegration({
   onSaved: () => void;
   onPending?: (pending: boolean) => void;
   /** The server says the source changed since this form opened. */
-  onStale?: () => void;
+  onStale?: () => Promise<void>;
   notice?: string;
 }) {
   const { user } = useAuth();
@@ -164,8 +164,17 @@ function AddIntegration({
       onSaved();
       if (open.current) onClose();
     } catch (e) {
-      if (editing && e instanceof ApiError && e.status === 409 && onStale) onStale();
-      else setError((e as Error).message);
+      if (editing && e instanceof ApiError && e.status === 409 && onStale) {
+        // Only a form that is still open reloads, and a failed reload is said, not hidden.
+        if (open.current)
+          await onStale().catch(
+            () =>
+              open.current &&
+              setError(
+                'This source changed, and the new version could not be loaded. Save again to retry.',
+              ),
+          );
+      } else setError((e as Error).message);
     } finally {
       setDraft('');
       setPending(false);
@@ -478,6 +487,8 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
   const [edit, setEdit] = useState<Integration | null>(null);
   // After a 409 the form is rebuilt from the fresh source, so no earlier value is carried over.
   const [reopened, setReopened] = useState(0);
+  const editShown = useRef<Integration | null>(null);
+  editShown.current = edit;
   const changedNotice =
     'This source changed while you were editing. The form now shows what is saved. Nothing was sent; check it and save again.';
   const [removing, setRemoving] = useState<Integration | null>(null);
@@ -896,18 +907,14 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
             setReopened(0);
           }}
           onStale={async () => {
-            try {
-              const fresh = (await api<Integration[]>('/integrations')).find(
-                (item) => item.id === edit.id,
-              );
-              result.reload();
-              if (fresh) {
-                setEdit(fresh);
-                setReopened((n) => n + 1);
-              } else setEdit(null);
-            } catch {
-              setEdit(null);
-            }
+            const fresh = (await api<Integration[]>('/integrations')).find(
+              (item) => item.id === edit.id,
+            );
+            // A form that was closed or replaced while this loaded must not change the new one.
+            if (!fresh || editShown.current !== edit) throw new Error('stale');
+            result.reload();
+            setEdit(fresh);
+            setReopened((n) => n + 1);
           }}
           onPending={(busy) =>
             setSaving(({ [edit.id]: was, ...rest }) =>
