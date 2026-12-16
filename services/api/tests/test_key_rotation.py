@@ -328,6 +328,30 @@ def test_an_operator_file_is_reencrypted_and_never_written(tmp_path, request, en
         assert refused.status_code == 409 and refused.json()["detail"] == secret_store.NEED_BOTH
         assert alone.read_bytes() == snapshot
 
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_reencrypt_that_cannot_hold_the_folder_is_the_locked_sentence(
+        tmp_path, request, engine_kind, monkeypatch):
+    """When the hold cannot open the key folder, re-encrypt answers 409 and leaves every row as it was."""
+    key = tmp_path / "server.key"
+    _write(key, [Fernet.generate_key(), Fernet.generate_key()])
+    root = tmp_path / "operator"
+    root.mkdir()
+    app, _data = _app(root, request, engine_kind, secret_key_file=str(key))
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        before = _rows(app)
+
+        def boom(_path):
+            raise secret_key.KeyUnavailable()
+
+        monkeypatch.setattr(secret_key, "hold_for_rotation", boom)
+        refused = _post(client, REENCRYPT, headers, None)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.LOCKED
+        assert _rows(app) == before and _audit(app, "secrets.reencrypted") is None
+
+
 @pytest.mark.parametrize("engine_kind", ENGINES)
 def test_a_member_the_portal_a_missing_token_the_demo_and_a_wrong_origin_change_nothing(
         tmp_path, request, engine_kind):
@@ -974,7 +998,7 @@ def test_a_save_while_reencrypt_is_open_is_the_busy_sentence(
 
 @pytest.mark.parametrize("engine_kind", ENGINES)
 def test_a_refused_reencrypt_releases_the_hold(tmp_path, request, engine_kind, monkeypatch):
-    """A refusal after the hold rolls the session back, and the next save is not left waiting."""
+    """A refusal after the hold rolls the session back, and another thread can take the hold."""
     settings, factory, key, new, _old = _operator(tmp_path, request, engine_kind)
     _write(key, [new, _old])
     monkeypatch.setattr(secret_key, "LOCK_WAIT", 1.0)
@@ -997,6 +1021,21 @@ def test_a_refused_reencrypt_releases_the_hold(tmp_path, request, engine_kind, m
         db.rollback()
     monkeypatch.setattr(secret_key, "hold_for_rotation", real_hold)
     monkeypatch.setattr(secret_key, "rotate_token", real_rotate)
+    outcome = []
+
+    def other():
+        try:
+            secret_key.hold_for_rotation(key)
+        except secret_key.KeyBusy:
+            outcome.append("busy")
+            return
+        secret_key.release_rotation()
+        outcome.append("free")
+
+    probe = threading.Thread(target=other)
+    probe.start()
+    probe.join(30)
+    assert outcome == ["free"] and not probe.is_alive()
     with factory() as db:
         _save(db, settings, owner_id="after", value=CANARY)
         db.commit()
