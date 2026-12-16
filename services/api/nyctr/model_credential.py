@@ -177,10 +177,11 @@ def prepare(body: dict) -> Plan:
     return Plan(kind, action, "", None, expected, True, {**fields, "secret_ref": ""})
 
 
-def refuse_copied(plan: Plan, address: str, model_name: str, reference: str) -> None:
-    """Refuse a key that was also typed into the address, the model name or the secret name."""
+def refuse_copied(plan: Plan, address: str, model_name: str, reference: str, typed: str | None = None) -> None:
+    """Refuse a key contained in the address, as typed or normalised, the model name or the secret name."""
     key = plan.api_key
-    if key is not None and key in {address, model_name, reference}:
+    fields = (address, typed, model_name, reference)
+    if key is not None and any(isinstance(field, str) and key in field for field in fields):
         raise HTTPException(422, COPIED)
 
 
@@ -212,7 +213,8 @@ def _match(row: dict | None, expected: str | None) -> None:
         if expected is None:
             return
         raise HTTPException(409, CONFLICT)
-    if not isinstance(expected, str) or len(expected) != len(current) or not hmac.compare_digest(expected, current):
+    if (not isinstance(expected, str) or not expected.isascii() or len(expected) != len(current)
+            or not hmac.compare_digest(expected, current)):
         raise HTTPException(409, CONFLICT)
 
 
@@ -243,12 +245,10 @@ def accept(db: Session, plan: Plan, *, current, address: str) -> None:
 
 
 def write(db: Session, settings, plan: Plan, address: str, actor: str) -> None:
-    """Save or remove the key. Keeping one does not open it, and a locked store blocks removal."""
+    """Save or remove the key. Keeping one does not open it, and removal deletes the row without opening it."""
     if plan.action == "kept":
         return
     if plan.action == "removed":
-        if key_status(db, settings, address) == LOCKED:
-            raise Locked()
         drop(db, settings, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD)
         return
     put(db, settings, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD, binding=binding_for(address),

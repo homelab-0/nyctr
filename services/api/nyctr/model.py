@@ -287,6 +287,8 @@ def _choice(db: Session, settings: Settings, now: InForce) -> str:
     """The credential this connection uses. The server's own key counts only when one would be sent."""
     if now.source != "console":
         return "server" if now.connected and _key(now, settings) else "none"
+    if model_credential._saved(db) is not None:
+        return "stored"
     row = db.get(Setting, KEY)
     value = row.value if row is not None else None
     if not isinstance(value, dict):
@@ -326,10 +328,8 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
         raise ValueError("shape") from None
     connection.endpoint = connection.endpoint.rstrip("/")
     check(connection, settings)
-    model_credential.refuse_copied(plan, connection.endpoint, connection.model, connection.secret_ref)
-    raw_endpoint = plan.fields.get("endpoint")
-    if plan.api_key is not None and isinstance(raw_endpoint, str) and plan.api_key == raw_endpoint:
-        raise HTTPException(422, model_credential.COPIED)
+    model_credential.refuse_copied(plan, connection.endpoint, connection.model, connection.secret_ref,
+                                   plan.fields.get("endpoint"))
     if plan.explicit and plan.credential == "server":
         own = _own(settings)
         try:

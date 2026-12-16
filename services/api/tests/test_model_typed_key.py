@@ -268,7 +268,7 @@ def test_a_saved_key_sends_nothing_and_no_other_key_is_used(tmp_path, request, e
 
 def test_a_locked_store_turns_the_typed_key_off_and_does_not_fall_back(
         tmp_path, request, engine_kind, endpoint):
-    """Nothing is sent, and replace or remove cannot drop the row while the key file is missing."""
+    """Nothing is sent. Replace stays refused while the key file is missing, and remove deletes the row."""
     app = installation(tmp_path, request, engine_kind)
     with TestClient(app) as client:
         headers = live_signin(client)
@@ -288,11 +288,12 @@ def test_a_locked_store_turns_the_typed_key_off_and_does_not_fall_back(
         (line,) = [item for item in client.get("/api/attention").json() if item["kind"] == "model"]
         assert line["detail"] == LOCKED
         revision = before["revision"]
-        for body in (typed(ROTATED, revision=revision), typed(action="remove", revision=revision, credential="none")):
-            refused = client.put("/api/model", headers=headers, json=body)
-            assert refused.status_code == 409 and refused.json()["detail"] == LOCKED
-            assert ROTATED not in refused.text and saved_secret(app) == before
-        assert endpoint.requests == []
+        refused = client.put("/api/model", headers=headers, json=typed(ROTATED, revision=revision))
+        assert refused.status_code == 409 and refused.json()["detail"] == LOCKED and saved_secret(app) == before
+        removed = client.put("/api/model", headers=headers, json=typed(
+            action="remove", revision=revision, credential="reference", secret_ref="NYCTR_MODEL_SECRET_MAIN"))
+        assert removed.status_code == 200 and removed.json()["key"] == "reference" and saved_secret(app) is None
+        assert ROTATED not in removed.text and endpoint.requests == []
         key_file.write_bytes(original)
 
 
