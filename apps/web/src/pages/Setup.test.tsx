@@ -45,6 +45,7 @@ function open(first: CollectionSchedule, mode: 'live' | 'demo' = 'live') {
     'GET /me/address': seen,
     'GET /presence': { items: [], enabled: false, reach_back_hours: 2 },
     'GET /notices': notices,
+    'GET /secrets/status': mode === 'demo' ? savedKeysDemo : savedKeys,
     'GET /collection': () => current,
     'PUT /collection': (body: unknown) => {
       const sent = body as { enabled: boolean; minutes: number };
@@ -63,6 +64,28 @@ function open(first: CollectionSchedule, mode: 'live' | 'demo' = 'live') {
 
 const toggle = () => screen.findByRole('switch', { name: 'Scheduled collection' });
 const interval = () => screen.getByLabelText('How often to collect') as HTMLSelectElement;
+
+/** A generated key with two saved secrets. The values are not in this answer. */
+const savedKeys = {
+  state: 'ready',
+  message: '/var/lib/nyctr/keys/secrets.key',
+  source: 'generated',
+  location: '/var/lib/nyctr/keys/secrets.key',
+  count: 2,
+  attention: '',
+  owners: { integration: 1, model: 1, notices: 0 },
+};
+
+/** The demo answer: saved keys are off, and the card offers no action. */
+const savedKeysDemo = {
+  state: 'demo',
+  message: 'Saved keys are off in the demo.',
+  source: '',
+  location: '',
+  count: 0,
+  attention: '',
+  owners: { integration: 0, model: 0, notices: 0 },
+};
 
 /** A notice setting with nothing saved, so the installation tab's notice card stays quiet. */
 const notices = {
@@ -83,6 +106,7 @@ const system = {
   'GET /me/address': seen,
   'GET /presence': { items: [], enabled: false, reach_back_hours: 2 },
   'GET /notices': notices,
+  'GET /secrets/status': savedKeys,
 };
 
 /** Holds back every later request of one kind until `release` is called. */
@@ -115,6 +139,12 @@ afterEach(() => {
 });
 
 describe('access rule in Setup', () => {
+  it('does not show saved keys beside the access rule', async () => {
+    openRule();
+    expect(await screen.findByRole('heading', { name: 'Access rule' })).toBeDefined();
+    expect(screen.queryByRole('heading', { name: 'Saved keys' })).toBeNull();
+  });
+
   /** Opens the rule tab over the fabricated rule; a save replaces it, as the server does. */
   function openRule() {
     let current = rules;
@@ -445,6 +475,13 @@ describe('access rule in Setup', () => {
 });
 
 describe('collection schedule in Setup', () => {
+  it('shows saved keys on this installation', async () => {
+    open(scheduleFixture());
+    expect(await screen.findByRole('heading', { name: 'Saved keys' })).toBeDefined();
+    expect(screen.getByText(/Nyctr made this key/)).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Make a new key' })).toBeDefined();
+  });
+
   it('shows the schedule in force and saves a new interval from the list', async () => {
     const { saved, user } = open(scheduleFixture({ source: 'default' }));
     expect((await toggle()).getAttribute('aria-checked')).toBe('true');
@@ -495,6 +532,7 @@ describe('collection schedule in Setup', () => {
       'GET /me/address': seen,
       'GET /presence': { items: [], enabled: false, reach_back_hours: 2 },
       'GET /notices': notices,
+      'GET /secrets/status': savedKeys,
       'GET /collection': scheduleFixture(),
       'PUT /collection': { __status: 403, detail: 'Administrator access required' },
     });

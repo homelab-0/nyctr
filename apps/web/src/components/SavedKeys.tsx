@@ -1,0 +1,152 @@
+import { useState } from 'react';
+import { post, useApi } from '../api';
+import { failureText } from '../lib/schedule';
+import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
+
+/** What GET /api/secrets/status returns. Counts only: the values stay on the server. */
+export interface KeyStatus {
+  state: string;
+  message: string;
+  source: string;
+  location: string;
+  count: number;
+  attention: string;
+  owners: { integration: number; model: number; notices: number };
+}
+
+const BACKUP =
+  'The key and the database are a pair. Back them up on the same days, and keep the copies apart. If the key is lost, every key typed into Nyctr is gone. A secret that stays on the server is not affected.';
+
+function standing(state: string): string {
+  if (state === 'ready') return 'Unlocked';
+  if (state === 'locked') return 'Locked';
+  if (state === 'demo') return 'Off';
+  return 'Not available';
+}
+
+function origin(source: string): string {
+  if (source === 'generated') return 'Nyctr made this key';
+  if (source === 'server') return 'Key from the server';
+  return '';
+}
+
+function named(count: number, label: string): string {
+  if (count === 0) return `none for ${label}`;
+  return `${count} for ${label}`;
+}
+
+function tally(status: KeyStatus): string {
+  if (!status.count) return 'No saved keys yet.';
+  const head = status.count === 1 ? '1 saved key' : `${status.count} saved keys`;
+  const { integration, model, notices } = status.owners;
+  return `${head}: ${named(integration, 'sources')}, ${named(model, 'the model')} and ${named(notices, 'notices')}.`;
+}
+
+/**
+ * Saved keys for an administrator: where the key is, how many secrets it locks, and the recovery
+ * actions. The values are never on this card.
+ */
+export function SavedKeys() {
+  const read = useApi<KeyStatus>('/secrets/status');
+  const [held, setHeld] = useState<KeyStatus | null>(null);
+  const [word, setWord] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState<'rotate' | 'reencrypt' | 'forget' | null>(null);
+  const status = held ?? read.data;
+  if (!status)
+    return read.error ? (
+      <ErrorState message={read.error} retry={read.reload} />
+    ) : (
+      <Loading text="Loading saved keys…" />
+    );
+  const generated = status.source === 'generated' && status.state === 'ready';
+  const server = status.source === 'server' && status.state === 'ready';
+  const live = status.state !== 'demo';
+  const run = async (kind: 'rotate' | 'reencrypt' | 'forget') => {
+    setBusy(kind);
+    setError(null);
+    setNote(null);
+    try {
+      const path =
+        kind === 'rotate'
+          ? '/secrets/rotate'
+          : kind === 'reencrypt'
+            ? '/secrets/reencrypt'
+            : '/secrets/forget';
+      const next = await post<KeyStatus>(path, kind === 'forget' ? { confirm: 'forget' } : {});
+      setHeld(next);
+      if (kind === 'forget') setWord('');
+      setNote(
+        kind === 'forget'
+          ? 'Every saved key has been removed. Type each one again where it is used.'
+          : kind === 'rotate'
+            ? 'Nyctr is using a new key. Back it up with the database.'
+            : 'Saved keys were re-encrypted. You can take the old key out of the file.',
+      );
+    } catch (caught) {
+      setError(failureText(caught));
+    }
+    setBusy(null);
+  };
+  return (
+    <Panel title="Saved keys" hint={BACKUP}>
+      <div className="stack">
+        <p>
+          <strong>{standing(status.state)}</strong>
+          {origin(status.source) ? `. ${origin(status.source)}` : ''}
+        </p>
+        {status.location && <p className="mono">{status.location}</p>}
+        <p>{tally(status)}</p>
+        {status.attention && <Notice>{status.attention}</Notice>}
+        {status.state !== 'ready' && <p>{status.message}</p>}
+        {generated && (
+          <button
+            type="button"
+            className="button secondary full"
+            disabled={busy !== null}
+            onClick={() => void run('rotate')}
+          >
+            Make a new key
+          </button>
+        )}
+        {server && (
+          <button
+            type="button"
+            className="button secondary full"
+            disabled={busy !== null}
+            onClick={() => void run('reencrypt')}
+          >
+            Re-encrypt saved keys
+          </button>
+        )}
+        {live && (
+          <>
+            <Field
+              label="Type forget to remove every saved key"
+              hint="This removes every key typed into Nyctr. Secrets that stay on the server are kept."
+            >
+              <input
+                value={word}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy !== null}
+                onChange={(event) => setWord(event.target.value)}
+              />
+            </Field>
+            <button
+              type="button"
+              className="button danger full"
+              disabled={word !== 'forget' || busy !== null}
+              onClick={() => void run('forget')}
+            >
+              Forget saved keys
+            </button>
+          </>
+        )}
+        <InlineError message={error} />
+        {note && <Success>{note}</Success>}
+      </div>
+    </Panel>
+  );
+}

@@ -19,7 +19,18 @@ const when = (value: string | null) =>
 /** Says a key is saved, when, and by whom, and any reason it cannot be used. Never the key. */
 export function KeyChip({ credential }: { credential?: SourceCredential }) {
   const { user } = useAuth();
-  if (!credential?.saved) return null;
+  if (!credential?.saved) {
+    if (credential?.source !== 'stored' || !credential.problem) return null;
+    return (
+      <div className="key-chip problem">
+        <span className="key-chip-head">
+          <TriangleAlert size={13} />
+          Key not usable
+        </span>
+        <span className="small-text">{credential.problem}</span>
+      </div>
+    );
+  }
   const by = credential.saved_by === user?.id ? 'you' : 'another administrator';
   return (
     <div className={`key-chip${credential.problem ? ' problem' : ''}`}>
