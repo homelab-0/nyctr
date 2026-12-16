@@ -563,6 +563,7 @@ def test_a_typed_save_holds_until_its_commit(tmp_path, request, engine_kind, mon
     monkeypatch.setattr(secret_key, "LOCK_WAIT", 30.0)
     paused, release = threading.Event(), threading.Event()
     parked, allow = threading.Event(), threading.Event()
+    committed, close = threading.Event(), threading.Event()
     waiting, held = threading.Event(), threading.Event()
 
     def stop(step):
@@ -572,6 +573,9 @@ def test_a_typed_save_holds_until_its_commit(tmp_path, request, engine_kind, mon
         elif step == "save-parked":
             parked.set()
             assert allow.wait(30)
+        elif step == "save-committed":
+            committed.set()
+            assert close.wait(30)
         elif paused.is_set() and step == "waiting":
             waiting.set()
         elif paused.is_set() and step == "held":
@@ -587,9 +591,12 @@ def test_a_typed_save_holds_until_its_commit(tmp_path, request, engine_kind, mon
                                  binding=BINDING, value=CANARY, actor=ACTOR)
                 secret_key._checkpoint("save-parked")
                 db.commit()
+                # Still inside the session. The commit has to have released the hold already.
+                secret_key._checkpoint("save-committed")
         except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
             errors.append(exc)
         finally:
+            # The check already ran. This only clears a hold the commit left behind.
             secret_key.release_rotation()
 
     def rotate():
@@ -609,13 +616,16 @@ def test_a_typed_save_holds_until_its_commit(tmp_path, request, engine_kind, mon
         release.set()
         assert parked.wait(30) and not held.is_set()
         allow.set()
-        saver.join(30)
+        assert committed.wait(30)
         assert held.wait(30)
+        close.set()
+        saver.join(30)
         rotator.join(30)
         assert errors == []
     finally:
         release.set()
         allow.set()
+        close.set()
         saver.join(30)
         rotator.join(30)
 
