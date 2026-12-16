@@ -25,6 +25,8 @@ ENGINES = ["sqlite", pytest.param("postgresql", marks=pytest.mark.postgres)]
 FILE_STEPS = ["pair-temp", "pair-renamed", "single-temp", "single-renamed"]
 ROW_STEPS = ["rows", "resealed"]
 ROTATE, REENCRYPT = "/api/secrets/rotate", "/api/secrets/reencrypt"
+FORGET = "/api/secrets/forget"
+WORD = {"confirm": "forget"}
 ACTIONS = ("secrets.key_created", "secrets.reencrypted")
 
 def _store(tmp_path, request, engine_kind):
@@ -311,9 +313,10 @@ def test_an_operator_file_is_reencrypted_and_never_written(tmp_path, request, en
         broken = b"not-a-key\n"
         target.write_bytes(broken)
         target.chmod(0o600)
-        refused = _post(client, REENCRYPT, headers, None)
-        assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DAMAGED, refused.text
-        assert target.read_bytes() == broken and link.is_symlink() and _rows(app)[0] == tokens
+        for path, body in ((REENCRYPT, None), (FORGET, WORD)):
+            refused = _post(client, path, headers, body)
+            assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DAMAGED, refused.text
+            assert target.read_bytes() == broken and link.is_symlink() and _rows(app)[0] == tokens
     alone = tmp_path / "one.key"
     _write(alone, [Fernet.generate_key()])
     snapshot = alone.read_bytes()
@@ -328,7 +331,7 @@ def test_an_operator_file_is_reencrypted_and_never_written(tmp_path, request, en
 @pytest.mark.parametrize("engine_kind", ENGINES)
 def test_a_member_the_portal_a_missing_token_the_demo_and_a_wrong_origin_change_nothing(
         tmp_path, request, engine_kind):
-    """Rotate and re-encrypt stay as they were for those callers. The demo refuses both."""
+    """Rotate, re-encrypt and forget stay as they were for those callers. The demo refuses forget."""
     app, _data = _app(tmp_path, request, engine_kind, public_url="http://console.test",
                       portal_url="http://portal.test")
     with TestClient(app, base_url="http://console.test") as desk, \
@@ -344,7 +347,7 @@ def test_a_member_the_portal_a_missing_token_the_demo_and_a_wrong_origin_change_
             (desk, {}),
             (desk, {**admin, "Origin": "https://evil.example"}),
         )
-        calls = ((ROTATE, None), (REENCRYPT, None))
+        calls = ((ROTATE, None), (REENCRYPT, None), (FORGET, WORD))
         for client, headers in callers:
             for path, body in calls:
                 refused = _post(client, path, headers, body)
@@ -355,14 +358,14 @@ def test_a_member_the_portal_a_missing_token_the_demo_and_a_wrong_origin_change_
                                cookie_secure=False))
     with TestClient(demo) as client:
         headers = signin(client)
-        for path, body in ((ROTATE, None), (REENCRYPT, None)):
+        for path, body in ((ROTATE, None), (REENCRYPT, None), (FORGET, WORD)):
             refused = _post(client, path, headers, body)
             assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DEMO
             assert CANARY not in refused.text
 
 @pytest.mark.parametrize("engine_kind", ENGINES)
 def test_a_damaged_key_file_is_left_where_it_is(tmp_path, request, engine_kind):
-    """Make a new key stops before the commit, and says to move the file away."""
+    """Make a new key and forget both stop before the commit, and both say to move the file away."""
     app, data = _app(tmp_path, request, engine_kind)
     with TestClient(app) as client:
         headers = live_signin(client)
@@ -372,11 +375,12 @@ def test_a_damaged_key_file_is_left_where_it_is(tmp_path, request, engine_kind):
         path.write_bytes(held)
         path.chmod(0o600)
         before = _rows(app)
-        refused = _post(client, ROTATE, headers, None)
-        assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DAMAGED
-        assert CANARY not in refused.text
-        assert path.read_bytes() == held and _rows(app) == before
-        assert list(path.parent.glob(".secrets.key.new")) == []
+        for route, body in ((ROTATE, None), (FORGET, WORD)):
+            refused = _post(client, route, headers, body)
+            assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DAMAGED
+            assert CANARY not in refused.text
+            assert path.read_bytes() == held and _rows(app) == before
+            assert list(path.parent.glob(".secrets.key.new")) == []
 
 def _identity(app, owner_id):
     with app.state.session_factory() as db:

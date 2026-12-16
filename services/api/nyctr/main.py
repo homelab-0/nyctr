@@ -188,8 +188,8 @@ def _save_new_integration(factory, settings: Settings, actor: str, body: dict) -
     with factory() as db:
         row = Integration(provider=prepared.provider, name=prepared.name, config=config,
                           secret_ref=prepared.plan.secret_ref, capabilities=capabilities_for(prepared.provider))
-        # Before the first write. A typed key and a rotation share one hold, and this row must not
-        # take the database lock while that hold is still someone else's.
+        # Before the first write. A typed key and Forget share one hold, and this row must not take
+        # the database lock while that hold is still someone else's.
         if prepared.plan.action == "replaced":
             _apply_secret(db, lambda: secret_store.hold_save(db, settings))
         db.add(row)
@@ -1207,11 +1207,11 @@ def create_app(settings: Settings | None = None):
     def secrets_status(request: Request, _user=Depends(admin), db: Session = Depends(get_db)):
         return secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
 
-    def _change_secrets(request: Request, db: Session, actor: str, action, *, finish=False):
-        """Run one saved-key change and commit it. Publishing ``[new]`` follows that commit.
+    def _change_secrets(request: Request, db: Session, actor: str, action, *, finish=False, retire=False):
+        """Run one saved-key change and commit it. The file step follows that commit.
 
         Once the rows are committed, a file step that fails does not say nothing was saved.
-        The answer is the status, plus a note that the old key is still in the file.
+        The answer is the status, plus a note that says what is still left in the file.
         """
         try:
             try:
@@ -1221,11 +1221,18 @@ def create_app(settings: Settings | None = None):
                 db.rollback()
                 raise HTTPException(409, str(error)) from None
             note = ""
+            set_aside = False
             try:
                 if finish:
                     secret_store.finish_new_key(settings, produced)
+                if retire:
+                    set_aside = secret_store.retire_generated(settings)
             except secret_store.Refused:
-                note = secret_store.ROTATE_NOTE
+                note = secret_store.ROTATE_NOTE if finish else secret_store.FORGET_NOTE
+            else:
+                if set_aside:
+                    secret_store.note_key_set_aside(db, produced)
+                    db.commit()
             report = secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
             if note:
                 report["note"] = note
@@ -1243,6 +1250,26 @@ def create_app(settings: Settings | None = None):
     def secrets_reencrypt(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
         """Re-encrypt under the operator file the operator has already set to the new key and the old one."""
         return _change_secrets(request, db, user.id, lambda actor: secret_store.reencrypt(db, settings, actor))
+
+    @app.post("/api/secrets/forget")
+    async def secrets_forget(request: Request, user=Depends(admin)):
+        """Remove every saved key when the body is the word forget. A damaged key file is left as it is.
+
+        The body is read here. Deleting the rows and retiring the file are database and disk work,
+        so they run off this loop, on a session that thread opens.
+        """
+        raw = await request.body()
+        actor = user.id
+
+        def work():
+            with request.app.state.session_factory() as db:
+                def action(who: str) -> str:
+                    secret_store.read_forget(raw)
+                    return secret_store.forget(db, settings, who)
+
+                return _change_secrets(request, db, actor, action, retire=True)
+
+        return await off_loop(work)
 
     @app.get("/api/users")
     def users(_user=Depends(admin), db: Session = Depends(get_db)):

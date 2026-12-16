@@ -339,7 +339,7 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
             raise Refused("The server's own key is sent only to the address set beside it, "
                           "and only when that key is set.")
     # The rotation hold comes before the row lock. Taking the row lock first, then waiting, can stall
-    # the other writer on SQLite while this request waits for the key file.
+    # Forget on SQLite while this request waits for Forget.
     if plan.action == "replaced":
         try:
             hold_save(db, settings)

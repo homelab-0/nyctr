@@ -728,6 +728,11 @@ def _saved_or_server(db, integration):
         return None, str(error)
     if key:
         return key, None
+    # An empty name is a typed key. With the row gone, collection stops and asks for the key again.
+    if integration.secret_ref == "":
+        from .secret_store import UNUSABLE
+
+        return None, UNUSABLE
     if SECRET_REF.fullmatch(integration.secret_ref or "") is None:
         return None, "secret_ref"
     return None, "secret"
