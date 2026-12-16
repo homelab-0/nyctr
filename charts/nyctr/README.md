@@ -44,6 +44,7 @@ does not create Secret objects, generate passwords, or accept inline credentials
 | Optional local bootstrap | `auth.local.bootstrap.existingSecret`, `emailKey`, `passwordKey` | Administrator email and a password of at least 12 characters |
 | OIDC | `auth.oidc.existingSecret`, `clientSecretKey` | Confidential application client secret |
 | Provider credential | Each `connectors.secrets` entry | API key selected by that entry's `key` |
+| Key for typed keys (optional) | `secretKey.existingSecret`, `key` | A key file made as in the [deploy README](../../deploy/README.md#making-your-own-key-file), one to three lines |
 | Private console trust | `connectors.caBundle.existingSecret`, `key` | Combined PEM bundle containing private CA and required public roots |
 
 Configure database authentication and TLS at PostgreSQL and in the connection
@@ -301,6 +302,55 @@ It does not configure OIDC, PostgreSQL, or browser certificate trust. A provider
 key alone never lets Nyctr change that provider; see the next section. Proxmox
 and Pi-hole destinations also need their hostname in `connectors.hosts` and
 their own `NYCTR_CONNECTOR_SECRET_*` entry.
+
+### Keys typed in the console
+
+An administrator can type a source, model or notice key into the console. Nyctr
+stores it encrypted in the database, and a separate key file unlocks it. Pick
+where that file comes from:
+
+```yaml
+# A key file you provide. It wins, is mounted read-only, and Nyctr never writes it.
+secretKey:
+  existingSecret: nyctr-secret-key
+  key: secrets.key   # the entry in the Secret
+```
+
+```yaml
+# Or a key Nyctr makes on its first start, kept on a volume.
+persistence:
+  enabled: true
+  size: 64Mi
+  storageClassName: ""        # empty uses the cluster default
+  existingClaim: ""           # or name a claim you made yourself
+```
+
+The Secret becomes a read-only file and the chart sets `NYCTR_SECRET_KEY_FILE`
+to it. The volume is mounted at `/var/lib/nyctr`, where the image looks. The
+claim the chart makes is kept when the release is removed, because deleting it
+deletes the key. If you set both, the Secret is used and the volume stays unused
+for the key. Both are refused in demo mode.
+
+The pod runs as UID 10001 with `fsGroup: 10001`, so the volume's storage class must
+apply that group to the volume. If it does not, the directory is not writable and
+the console says Nyctr has nowhere lasting to keep its key; fix the volume's
+owner rather than running the pod as root. This chart has not been run against
+a real PersistentVolume.
+
+With neither set, typing keys stays unavailable, and the console says Nyctr has
+nowhere lasting to keep its key. Keys that name a server secret keep working. The
+chart never makes a Secret for you and never uses `lookup`: a Secret made at
+render time is replaced each time Flux or Argo applies the chart again, and that
+would silently change the key and lock every saved key.
+
+Back the key up as a pair with the database, and store the two apart. If the key
+is lost, saved keys cannot be recovered; an administrator chooses **Forget saved
+keys** and types them again. Rotation, the states the console shows and the
+difference between a key you provide and one Nyctr makes are in the
+[deploy README](../../deploy/README.md#encryption-key). Encryption protects a
+stolen database on its own. It does not protect against someone who controls the
+cluster, the volume or the pod. One replica only: two pods on separate volumes
+would each make a key, and the console would show the mismatch as locked.
 
 ### What Nyctr may change and do on its own
 

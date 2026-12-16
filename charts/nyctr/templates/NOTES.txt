@@ -14,6 +14,13 @@ No collection schedule: it collects when an administrator asks or a nudge arrive
 No collection schedule: it collects only when an administrator asks. The guest cut-off rule and lock-out act only then.
 {{- end }}
 {{- end }}
+{{- if .Values.secretKey.existingSecret }}
+Keys typed in the console unlock with the key file from Secret {{ .Values.secretKey.existingSecret }}. Back it up, and store it apart from the database backup.
+{{- else if .Values.persistence.enabled }}
+Keys typed in the console unlock with a key Nyctr makes on first start, kept on the volume at /var/lib/nyctr. Back it up with the database, and store it apart from it.
+{{- else }}
+Typing keys in the console is unavailable: no secretKey.existingSecret and no persistence. Keys that name a server secret still work.
+{{- end }}
 {{- end }}
 
 {{- if eq .Values.mode "demo" }}

@@ -119,6 +119,11 @@ spec:
                   name: {{ .existingSecret | quote }}
                   key: {{ .key | quote }}
             {{- end }}
+            {{- if .Values.secretKey.existingSecret }}
+            # The key you provide wins. Nyctr never creates or writes it.
+            - name: NYCTR_SECRET_KEY_FILE
+              value: /etc/nyctr/secret-key/secrets.key
+            {{- end }}
             {{- if .Values.connectors.caBundle.existingSecret }}
             - name: NYCTR_CONNECTOR_CA_BUNDLE
               value: /etc/nyctr/connector-ca/ca-bundle.crt
@@ -193,6 +198,15 @@ spec:
             - name: demo-data
               mountPath: /var/lib/nyctr
             {{- end }}
+            {{- if .Values.persistence.enabled }}
+            - name: nyctr-data
+              mountPath: /var/lib/nyctr
+            {{- end }}
+            {{- if .Values.secretKey.existingSecret }}
+            - name: secret-key
+              mountPath: /etc/nyctr/secret-key
+              readOnly: true
+            {{- end }}
             {{- if .Values.connectors.caBundle.existingSecret }}
             - name: connector-ca
               mountPath: /etc/nyctr/connector-ca
@@ -207,6 +221,21 @@ spec:
         - name: demo-data
           emptyDir:
             sizeLimit: 64Mi
+        {{- end }}
+        {{- if .Values.persistence.enabled }}
+        - name: nyctr-data
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "nyctr.fullname" .)) .Values.persistence.existingClaim | quote }}
+        {{- end }}
+        {{- if .Values.secretKey.existingSecret }}
+        - name: secret-key
+          secret:
+            secretName: {{ .Values.secretKey.existingSecret | quote }}
+            # Group read for the pod's group; nothing for anyone else.
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.secretKey.key | quote }}
+                path: secrets.key
         {{- end }}
         {{- if .Values.connectors.caBundle.existingSecret }}
         - name: connector-ca

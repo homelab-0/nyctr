@@ -375,10 +375,40 @@ passes for a proxy and can name any address; Nyctr cannot tell the two apart.
 | Model cites something it was not shown | Citations are resolved against the pack on the server and dropped when they do not match |
 | Graph query exhausts the server | Administrator-only, query-only, with length, depth and returned-object limits |
 
+## Keys typed into the console
+
+A key an administrator types for a source, the model or a notice signature is
+stored in one table, encrypted with a key held outside the database. Only
+`nyctr/secret_store.py` reads that table. A saved value is bound to its owner and
+field, so one copied to another row does not open. No key appears in an API
+answer, an audit record, a log, the address, or browser storage, and a refusal
+never repeats what was typed.
+
+Where the key lives: either a file the operator provides
+(`NYCTR_SECRET_KEY_FILE`, which wins and which Nyctr never writes), or one Nyctr
+makes at start, only when no saved key exists, only on a volume of its own and
+never over a damaged or existing file. With neither, typing is unavailable. A key
+file that is missing or does not match locks the saved keys: sources stop, the
+model goes off and notices are held, and nothing is sent unsigned or with another
+key. Nyctr never falls back to a server secret in their place.
+
+What this protects: someone who steals the database, or a copy of its backup,
+cannot read the saved keys. What it does not protect: anyone who controls the
+host, the key volume or the Nyctr process can read the key and what it opens. The
+administrator's browser session is the other way in, so a key is write-only in
+the console. Back the key and database up as a pair and store them apart.
+
+Losing the key loses every typed key, and Nyctr keeps running. An administrator
+recovers by choosing **Forget saved keys** and typing each key again. That choice
+is deliberate, audited, and needs the typed word `forget`. A generated key can be
+rotated from the console; a key file the operator provides is rotated by the
+operator. Both are described in [the deploy README](../deploy/README.md#encryption-key).
+
 ## Deployment responsibilities
 
 Use HTTPS, retain secure cookies in live deployments, keep the service behind
-appropriate network controls, and protect database backups. Set a strong initial
+appropriate network controls, and protect database backups. If administrators
+type keys in the console, keep the key file's backup apart from the database's. Set a strong initial
 administrator password or configure OIDC. Configure narrowly scoped provider
 credentials where their APIs support it. Never disable TLS verification to make
 a console connection succeed; configure a valid trust chain instead.

@@ -36,6 +36,15 @@ services:
       NYCTR_AI_TRACE: ${NYCTR_AI_TRACE:-off}
       NYCTR_MODEL_HOSTS: ${NYCTR_MODEL_HOSTS:-}
       NYCTR_MODEL_SECRET_MAIN: ${NYCTR_MODEL_SECRET_MAIN:-}
+      # To use a key file you provide instead, mount it read-only and set
+      # NYCTR_SECRET_KEY_FILE to its path. That file wins and Nyctr never writes it.
+      NYCTR_SECRET_KEY_FILE: ${NYCTR_SECRET_KEY_FILE:-}
+    volumes:
+      # The key Nyctr makes for keys typed in the console. Back it up on the same
+      # schedule as the database (live-data), but store it apart from it: a
+      # database backup with no key is not readable, and that is the point.
+      # Do not delete this volume while saved keys exist.
+      - nyctr-data:/var/lib/nyctr
   database:
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
@@ -43,3 +52,6 @@ services:
       - live-data:/var/lib/postgresql/data
 volumes:
   live-data:
+  # Holds only the key. Kept apart from live-data so the two are never lost,
+  # copied or backed up as one thing by accident.
+  nyctr-data:

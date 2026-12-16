@@ -121,6 +121,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- if and .Values.assistant.existingSecret (empty .Values.assistant.baseUrl) -}}
 {{- fail "assistant.existingSecret is set but no assistant endpoint is configured." -}}
 {{- end -}}
+{{- if and .Values.persistence.existingClaim (not .Values.persistence.enabled) -}}
+{{- fail "persistence.existingClaim is set but persistence.enabled is false." -}}
+{{- end -}}
 {{- if .Values.ingress.enabled -}}
 {{- $_ := required "ingress.className is required." .Values.ingress.className -}}
 {{- $_ := required "ingress.tlsSecretName must reference an existing certificate Secret." .Values.ingress.tlsSecretName -}}
@@ -180,6 +183,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- end -}}
 {{- if or (not (empty .Values.providerWrites)) (ne (int .Values.collection.intervalSeconds) 0) .Values.collection.nudge.existingSecret .Values.assistant.baseUrl .Values.assistant.existingSecret (not (empty .Values.assistant.hosts)) (not (empty .Values.assistant.secrets)) -}}
 {{- fail "Demo mode simulates every change and answers from samples; it cannot receive provider write permission, scheduled collection, a nudge token or a model endpoint." -}}
+{{- end -}}
+{{- if or .Values.secretKey.existingSecret .Values.persistence.enabled .Values.persistence.existingClaim -}}
+{{- fail "Demo mode keeps no saved keys; secretKey and persistence are for live mode." -}}
 {{- end -}}
 {{- if eq (empty .Values.database.existingSecret) (not .Values.demo.ephemeralDatabase) -}}
 {{- fail "Demo requires exactly one external database Secret or demo.ephemeralDatabase=true." -}}
