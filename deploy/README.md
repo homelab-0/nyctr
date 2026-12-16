@@ -140,8 +140,11 @@ host, the volumes or the Nyctr process can read both the key and what it opens.
   file that still opens what is saved. Take a fresh backup of the key afterwards.
 - **A key file you provide.** Nyctr does not write it. Provide a file with the new
   key first and the old one second, choose **Re-encrypt saved keys**, then provide
-  a file with only the new key. Do not save or change a key while it
-  re-encrypts. If a saved key later says it can't be used, type it again.
+  a file with only the new key. Re-encrypt holds saving back first. A save
+  already under way finishes first and is re-encrypted with the rest. A save
+  that arrives meanwhile is refused with "Nyctr is still writing its key", saves
+  nothing, and works once Re-encrypt is done. If Nyctr cannot open the key folder,
+  Re-encrypt changes nothing and the card says the saved keys are locked.
 
 ### Losing the key
 
