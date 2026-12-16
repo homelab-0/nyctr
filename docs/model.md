@@ -17,7 +17,7 @@ the endpoint refused (with the HTTP status), it could not be reached, something
 answered in the wrong shape, or no answer came in time. Nothing the endpoint
 said is repeated.
 
-The key can be typed in the card (**Paste the key**) or named as a server secret
+The key can be typed in the card (**Type the key here**) or named as a server secret
 (**Use a server secret**). A typed key is stored encrypted, shown only as saved,
 never read back, and cleared from the page once saved. It needs the key that
 unlocks saved keys: see the [deploy README](../deploy/README.md#encryption-key).

@@ -320,7 +320,7 @@ def test_a_volume_handed_over_with_group_ownership_only_still_holds_the_key(rig,
         assert (again.keys()["state"], again.keys()["count"]) == ("ready", 1)
         docker("rm", "-f", again.name)
     finally:
-        as_root(rig, handed, "rm -rf /v/data /v/keys", check=False)
+        as_root(rig, handed, f"rm -rf /v/data /v/keys && chown {os.getuid()}:{os.getgid()} /v && chmod 0755 /v", check=False)
 
 
 def test_a_permission_walk_over_a_restored_volume_locks_the_key_until_it_is_set_back(rig, tmp_path):
@@ -346,4 +346,4 @@ def test_a_permission_walk_over_a_restored_volume_locks_the_key_until_it_is_set_
         status = cured.keys()
         assert (status["state"], status["count"]) == ("ready", 1)
     finally:
-        as_root(rig, restored, "rm -rf /v/data /v/keys", check=False)
+        as_root(rig, restored, f"rm -rf /v/data /v/keys && chown {os.getuid()}:{os.getgid()} /v && chmod 0755 /v", check=False)
