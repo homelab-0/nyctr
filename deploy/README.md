@@ -122,7 +122,8 @@ The key and the database are a pair. Neither is any use without the other. Back
 them up on the same schedule, and **store them apart**: separate volumes, and
 separate backups or a password manager. Then a stolen database backup holds no
 usable keys. Keep old backups of the key as long as you keep the database backups
-they open.
+they open. Rotating the key replaces the old one, so take a new key backup right
+after every rotation. A database backup made before it needs the old key.
 
 **If the key is lost, every typed key is gone for good.** Nyctr keeps running.
 Sources, the model and notices that used a typed key then need it typed again,
@@ -147,6 +148,12 @@ host, the volumes or the Nyctr process can read both the key and what it opens.
   Re-encrypt changes nothing and the card says the saved keys are locked.
 
 ### Losing the key
+
+If the key volume was replaced with an empty one, Forget is refused with the
+locked sentence, because Nyctr cannot open a `keys` folder that is not there.
+Make the folder first: `keys` inside the data directory (`/var/lib/nyctr`, or
+`/var/lib/nyctr/data` with the chart), owned by UID 10001 with mode 0700. Then
+Forget works.
 
 Choose **Forget saved keys** on the card and type the word `forget`. It removes
 every saved key and its check in one step, and is recorded in the activity record
