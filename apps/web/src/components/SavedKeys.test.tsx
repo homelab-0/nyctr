@@ -1,7 +1,8 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setCsrfToken } from '../api';
+import { savedKeysChanged } from '../lib/key-cards';
 import { mockApi } from '../test/mock-api';
 import { SavedKeys, type KeyStatus } from './SavedKeys';
 
@@ -184,5 +185,99 @@ describe('saved keys card', () => {
     ).toBe(true);
     expect(await screen.findByText('Read again.')).toBeDefined();
     expect(reads).toBeGreaterThan(1);
+  });
+
+  it('replaces the count kept from the last action when a model or notice save reads it again', async () => {
+    const gates: ((status: KeyStatus) => void)[] = [];
+    let reads = 0;
+    mockApi({
+      'GET /secrets/status': () => {
+        reads += 1;
+        if (reads === 1) return generated;
+        return new Promise<KeyStatus>((resolve) => {
+          gates.push(resolve);
+        });
+      },
+      'POST /secrets/rotate': { ...generated, count: 4 },
+    });
+    render(<SavedKeys />);
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Make a new key' }));
+    expect(await screen.findByText(/4 saved keys/)).toBeDefined();
+    savedKeysChanged();
+    await waitFor(() => expect(reads).toBe(2));
+    expect(screen.getByText(/4 saved keys/)).toBeDefined();
+    gates[0]({ ...generated, count: 7 });
+    expect(await screen.findByText(/7 saved keys/)).toBeDefined();
+    expect(screen.queryByText(/4 saved keys/)).toBeNull();
+  });
+
+  it('keeps a newer count when the read after a lost forget finishes later', async () => {
+    const gates: ((status: KeyStatus) => void)[] = [];
+    let reads = 0;
+    mockApi({
+      'GET /secrets/status': () => {
+        reads += 1;
+        if (reads === 1) return { ...generated, count: 1 };
+        return new Promise<KeyStatus>((resolve) => {
+          gates.push(resolve);
+        });
+      },
+      'POST /secrets/rotate': { ...generated, count: 4 },
+      'POST /secrets/forget': () => {
+        throw new Error('lost');
+      },
+    });
+    render(<SavedKeys />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Make a new key' }));
+    expect(await screen.findByText(/4 saved keys/)).toBeDefined();
+    await user.type(
+      screen.getByRole('textbox', { name: /^Type forget to remove every saved key/ }),
+      'forget',
+    );
+    await user.click(screen.getByRole('button', { name: 'Forget saved keys' }));
+    await waitFor(() => expect(reads).toBe(2));
+    savedKeysChanged();
+    await waitFor(() => expect(reads).toBe(3));
+    expect(screen.getByText(/4 saved keys/)).toBeDefined();
+    expect(screen.queryByText(/1 saved key/)).toBeNull();
+    gates[1]({ ...generated, count: 7 });
+    expect(await screen.findByText(/7 saved keys/)).toBeDefined();
+    await act(async () => {
+      gates[0]({ ...generated, count: 1 });
+    });
+    expect(screen.getByText(/7 saved keys/)).toBeDefined();
+    expect(screen.queryByText(/1 saved key/)).toBeNull();
+  });
+
+  it('says the count may be out of date when the read after forget fails, and tries that read again', async () => {
+    let reads = 0;
+    mockApi({
+      'GET /secrets/status': () => {
+        reads += 1;
+        if (reads === 1) return generated;
+        if (reads === 2) throw new Error('offline');
+        return { ...generated, count: 5 };
+      },
+      'POST /secrets/forget': () => {
+        throw new Error('lost');
+      },
+    });
+    render(<SavedKeys />);
+    const user = userEvent.setup();
+    await user.type(
+      await screen.findByRole('textbox', { name: /^Type forget to remove every saved key/ }),
+      'forget',
+    );
+    await user.click(screen.getByRole('button', { name: 'Forget saved keys' }));
+    expect(await screen.findByText('Unable to reach Nyctr.')).toBeDefined();
+    expect(screen.getByText(/This count may be out of date/)).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeDefined();
+    expect(screen.getByText(/2 saved keys/)).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(/5 saved keys/)).toBeDefined();
+    expect(screen.queryByText(/This count may be out of date/)).toBeNull();
+    expect(screen.queryByText('Unable to reach Nyctr.')).toBeNull();
+    expect(reads).toBe(3);
   });
 });

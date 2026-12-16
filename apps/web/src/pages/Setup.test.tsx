@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setCsrfToken } from '../api';
 import { mockApi } from '../test/mock-api';
-import { modelFixture } from '../test/model';
+import { modelFixture, modelWithKey } from '../test/model';
 import { scheduleFixture, scheduleOff } from '../test/schedule';
 import type { AddressSeen, CollectionSchedule, Rules } from '../types';
 import Setup, { addressText } from './Setup';
@@ -703,6 +703,126 @@ describe('collection schedule in Setup', () => {
     expect(await screen.findByText('NYCTR_MODE')).toBeDefined();
     expect(screen.queryByText('Automatic collection')).toBeNull();
     expect(screen.queryByText('NYCTR_COLLECT_INTERVAL_SECONDS')).toBeNull();
+  });
+});
+
+describe('saved keys on the installation tab', () => {
+  const panel = async (name: string) => {
+    const heading = await screen.findByRole('heading', { name });
+    const section = heading.closest('section');
+    if (!section) throw new Error(`missing section ${name}`);
+    return section;
+  };
+
+  it('refreshes the model and notice credentials after forget and keeps what is still being typed', async () => {
+    const connected = modelWithKey();
+    const forgottenModel = modelWithKey({
+      saved: false,
+      revision: null,
+      saved_at: null,
+      saved_by: null,
+    });
+    const notice = {
+      target: 'https://notices.example/hook',
+      secret_ref: '',
+      unsigned: false,
+      signing: 'Notices are signed.',
+      problem: null,
+      editable: true,
+      hosts: [] as string[],
+      recent: [] as unknown[],
+      credential: {
+        source: 'stored' as const,
+        saved: true,
+        saved_at: '2026-12-10T09:30:00Z',
+        saved_by: 'admin-1',
+        revision: 'rev-1',
+        problem: null,
+      },
+    };
+    const forgottenNotice = {
+      ...notice,
+      credential: {
+        ...notice.credential,
+        saved: false,
+        revision: null,
+        saved_at: null,
+        saved_by: null,
+      },
+    };
+    let forgotten = false;
+    const calls = mockApi({
+      ...system,
+      'GET /collection': scheduleFixture(),
+      'GET /model': () => (forgotten ? forgottenModel : connected),
+      'GET /notices': () => (forgotten ? forgottenNotice : notice),
+      'POST /secrets/forget': () => {
+        forgotten = true;
+        return {
+          ...savedKeys,
+          count: 0,
+          owners: { integration: 0, model: 0, notices: 0 },
+        };
+      },
+      'PUT /model': forgottenModel,
+      'PUT /notices': forgottenNotice,
+    });
+    render(<Setup params={new URLSearchParams('tab=system')} />);
+    const user = userEvent.setup();
+    const model = await panel('Model');
+    const notices = await panel('Notices');
+    const keys = await panel('Saved keys');
+    const endpoint = await within(model).findByLabelText(/^Endpoint/);
+    await waitFor(() =>
+      expect((endpoint as HTMLInputElement).value).toBe('https://llm.example/v1'),
+    );
+    const address = await within(notices).findByLabelText(/^Address/);
+    await waitFor(() =>
+      expect((address as HTMLInputElement).value).toBe('https://notices.example/hook'),
+    );
+    expect(within(model).getByText('Key saved')).toBeDefined();
+    expect(within(notices).getByText('Key saved')).toBeDefined();
+    await user.click(within(model).getByRole('button', { name: 'Replace key' }));
+    await user.type(within(model).getByLabelText(/^New key/), 'typed-model-key');
+    await user.type(endpoint, '/edited');
+    await user.type(within(notices).getByLabelText(/^Signing secret/), 'typed-notice-key');
+    await user.type(address, '/edited');
+    await user.type(
+      within(keys).getByRole('textbox', { name: /^Type forget to remove every saved key/ }),
+      'forget',
+    );
+    await user.click(within(keys).getByRole('button', { name: 'Forget saved keys' }));
+    const key = await within(model).findByLabelText(/^Key/);
+    expect((key as HTMLInputElement).value).toBe('typed-model-key');
+    expect((endpoint as HTMLInputElement).value).toBe('https://llm.example/v1/edited');
+    expect((address as HTMLInputElement).value).toBe('https://notices.example/hook/edited');
+    expect((within(notices).getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe(
+      'typed-notice-key',
+    );
+    expect(within(model).queryByText('Key saved')).toBeNull();
+    expect(within(notices).queryByText('Key saved')).toBeNull();
+    const statusGets = () =>
+      calls.filter((call) => call.method === 'GET' && call.path === '/secrets/status').length;
+    const before = statusGets();
+    await user.click(within(model).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(statusGets()).toBeGreaterThan(before));
+    const modelPut = calls.filter((call) => call.method === 'PUT' && call.path === '/model').at(-1);
+    expect(modelPut?.body).toMatchObject({
+      endpoint: 'https://llm.example/v1/edited',
+      api_key: 'typed-model-key',
+      key_action: 'replace',
+    });
+    expect(modelPut?.body).not.toHaveProperty('expected_secret_revision');
+    await user.click(within(notices).getByRole('button', { name: 'Save' }));
+    const noticePut = calls
+      .filter((call) => call.method === 'PUT' && call.path === '/notices')
+      .at(-1);
+    expect(noticePut?.body).toMatchObject({
+      target: 'https://notices.example/hook/edited',
+      api_key: 'typed-notice-key',
+      key_action: 'replace',
+    });
+    expect(noticePut?.body).not.toHaveProperty('expected_secret_revision');
   });
 });
 

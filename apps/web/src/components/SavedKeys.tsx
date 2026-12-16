@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import { post, useApi } from '../api';
+import { useEffect, useRef, useState } from 'react';
+import { api, post, useApi } from '../api';
+import { savedKeysForgotten, watchSavedKeys } from '../lib/key-cards';
 import { failureText } from '../lib/schedule';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
 
@@ -57,10 +58,45 @@ function tally(status: KeyStatus): string {
 export function SavedKeys() {
   const read = useApi<KeyStatus>('/secrets/status');
   const [held, setHeld] = useState<KeyStatus | null>(null);
+  const [outOfDate, setOutOfDate] = useState(false);
   const [word, setWord] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState<'rotate' | 'reencrypt' | 'forget' | null>(null);
+  const [busy, setBusy] = useState<'rotate' | 'reencrypt' | 'forget' | 'read' | null>(null);
+  // A later read wins. An earlier one, still on its way, cannot put its answer back.
+  const generation = useRef(0);
+  const publish = (next: KeyStatus, ticket: number) => {
+    if (ticket !== generation.current) return false;
+    setHeld(next);
+    setOutOfDate(false);
+    return true;
+  };
+  const readStatus = async (ticket: number) => {
+    try {
+      return publish(await api<KeyStatus>('/secrets/status'), ticket);
+    } catch (readError) {
+      if (ticket !== generation.current) return false;
+      setOutOfDate(true);
+      setError(failureText(readError));
+      return false;
+    }
+  };
+  const readAgain = async () => {
+    const ticket = ++generation.current;
+    setBusy('read');
+    try {
+      if (await readStatus(ticket)) setError(null);
+    } finally {
+      setBusy(null);
+    }
+  };
+  useEffect(
+    () =>
+      watchSavedKeys(async () => {
+        await readStatus(++generation.current);
+      }),
+    [],
+  );
   const status = held ?? read.data;
   if (!status)
     return read.error ? (
@@ -83,14 +119,17 @@ export function SavedKeys() {
             ? '/secrets/reencrypt'
             : '/secrets/forget';
       const next = await post<KeyStatus>(path, kind === 'forget' ? { confirm: 'forget' } : {});
-      setHeld(next);
-      if (kind === 'forget') setWord('');
+      publish(next, ++generation.current);
+      if (kind === 'forget') {
+        setWord('');
+        savedKeysForgotten();
+      }
       setNote(next.note || DONE[kind]);
     } catch (caught) {
-      setHeld(null);
+      // Keep the count on screen. The read that follows says whether it is still true.
       if (kind === 'forget') setWord('');
       setError(failureText(caught));
-      void read.reload();
+      await readStatus(++generation.current);
     }
     setBusy(null);
   };
@@ -105,6 +144,14 @@ export function SavedKeys() {
           <p className="mono key-path">{status.location}</p>
         )}
         <p>{tally(status)}</p>
+        {outOfDate && (
+          <p>
+            This count may be out of date.{' '}
+            <button type="button" className="linklike" onClick={() => void readAgain()}>
+              Try again
+            </button>
+          </p>
+        )}
         {status.attention && <Notice>{status.attention}</Notice>}
         {status.state !== 'ready' && <p>{status.message}</p>}
         {generated && (

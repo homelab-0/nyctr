@@ -1,5 +1,6 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { ApiError, post, put, useApi } from '../api';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { ApiError, api, post, put, useApi } from '../api';
+import { savedKeysChanged, watchForgottenKeys, whenForgottenSettled } from '../lib/key-cards';
 import { failureText } from '../lib/schedule';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
 
@@ -75,7 +76,28 @@ export function NoticesPanel() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // Forget reads the credential again without replacing the form, so an address or a secret that
+  // is still being typed stays.
+  const [credentialNow, setCredentialNow] = useState<Credential | null>(null);
+  const credentialRef = useRef<Credential | null>(null);
   const now = saved ?? read.data;
+  useEffect(() => {
+    let live = true;
+    const stop = watchForgottenKeys(async () => {
+      try {
+        const next = await api<Notices>('/notices');
+        if (!live) return;
+        credentialRef.current = next.credential ?? null;
+        setCredentialNow(next.credential ?? null);
+      } catch {
+        // The next save sends the revision still on screen. A failed read does not invent one.
+      }
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, []);
   // The first read fills the form. A later save or test must not replace a draft typed since it began.
   useEffect(() => {
     if (!read.data) return;
@@ -118,6 +140,8 @@ export function NoticesPanel() {
       if (source === 'stored' || source === 'server' || source === 'none') setChoice(source);
     };
     try {
+      // A save started while forget is still reading the credential waits, then uses that read.
+      await whenForgottenSettled();
       if (kind === 'test') {
         const next = await post<Notices>('/notices/test');
         keepDraft(next);
@@ -126,7 +150,8 @@ export function NoticesPanel() {
         else if (latest.state !== 'sent') setError(latest.words);
         else setNote(latest.words);
       } else {
-        const removing = (shown === 'none' || shown === 'server') && Boolean(now.credential?.saved);
+        const live = credentialRef.current ?? now.credential;
+        const removing = (shown === 'none' || shown === 'server') && Boolean(live?.saved);
         const action = shown === 'stored' && sentDraft ? 'replace' : removing ? 'remove' : 'keep';
         const body: Record<string, string> = {
           target,
@@ -135,16 +160,21 @@ export function NoticesPanel() {
           secret_ref: shown === 'server' ? secretRef : '',
         };
         if (action === 'replace') body.api_key = sentDraft;
-        const revision = now.credential?.revision;
+        const revision = live?.revision;
         if ((action === 'replace' || action === 'remove') && revision)
           body.expected_secret_revision = revision;
-        keepDraft(await put<Notices>('/notices', body));
+        const next = await put<Notices>('/notices', body);
+        credentialRef.current = next.credential ?? null;
+        setCredentialNow(null);
+        keepDraft(next);
+        savedKeysChanged();
         setNote('Saved.');
       }
     } catch (caught) {
       const message = failureText(caught);
       setError(message === CONFLICT ? TRIED : message);
       if (caught instanceof ApiError && caught.status === 409) {
+        setCredentialNow(null);
         setSaved(null);
         void read.reload();
       }
@@ -155,7 +185,8 @@ export function NoticesPanel() {
     event.preventDefault();
     void run('save');
   };
-  const credential = now.credential;
+  const credential = credentialNow ?? now.credential;
+  credentialRef.current = credential ?? null;
   return (
     <Panel
       title="Notices"
