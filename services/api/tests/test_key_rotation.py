@@ -1,22 +1,31 @@
-"""A typed save holds the key until its own commit."""
+"""A new key and a re-encryption survive a simulated crash and a refusal."""
 
+import json
 import os
 import threading
+from pathlib import Path
 
 import pytest
-from conftest import live_app, live_signin
+from conftest import LIVE_ADMIN, LIVE_MEMBER, live_app, live_signin, seed_live_member, signin
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
 from test_collection_store import POSTGRES, postgres_database
-from test_secret_store import ACTOR, BINDING, _ready
+from test_secret_store import ACTOR, BINDING, _open, _ready, _save
 
 from nyctr import secret_key, secret_store
-from nyctr.models import Integration, Secret, Setting
+from nyctr.config import Settings
+from nyctr.main import create_app
+from nyctr.models import Audit, Integration, Secret, Setting, User
 
 CANARY = "CANARY-rotation-9f3a-typed-key"
 ENGINES = ["sqlite", pytest.param("postgresql", marks=pytest.mark.postgres)]
-
+FILE_STEPS = ["pair-temp", "pair-renamed", "single-temp", "single-renamed"]
+ROW_STEPS = ["rows", "resealed"]
+ROTATE, REENCRYPT = "/api/secrets/rotate", "/api/secrets/reencrypt"
+ACTIONS = ("secrets.key_created", "secrets.reencrypted")
 
 def _store(tmp_path, request, engine_kind):
     extra = {}
@@ -25,7 +34,6 @@ def _store(tmp_path, request, engine_kind):
         if not extra:
             pytest.skip(f"No PostgreSQL server is named in {POSTGRES}")
     return _ready(tmp_path, **extra)
-
 
 def _app(tmp_path, request, engine_kind, **overrides):
     data = tmp_path / "data"
@@ -40,6 +48,185 @@ def _app(tmp_path, request, engine_kind, **overrides):
         values.update(found)
     return live_app(tmp_path, **values), data
 
+def _post(client, path, headers, body):
+    if body is None:
+        return client.post(path, headers=headers)
+    return client.post(path, headers=headers, json=body)
+
+def _user(app):
+    with app.state.session_factory() as db:
+        return db.scalar(select(User.id).where(User.email == LIVE_ADMIN[0]))
+
+def _rows(app):
+    with app.state.session_factory() as db:
+        tokens = [row.token for row in db.scalars(select(Secret).order_by(Secret.owner_kind, Secret.owner_id))]
+        check = db.get(Setting, secret_store.CHECK_KEY)
+        return tokens, None if check is None else check.value["token"]
+
+def _audit(app, action):
+    with app.state.session_factory() as db:
+        row = db.scalar(select(Audit).where(Audit.action == action).order_by(Audit.created_at.desc()))
+        return None if row is None else {"actor": row.actor_id, "details": row.details}
+
+def _changes(app):
+    with app.state.session_factory() as db:
+        return db.scalar(select(func.count()).select_from(Audit).where(Audit.action.in_(ACTIONS)))
+
+def _stop(monkeypatch, step):
+    def checkpoint(name):
+        if name == step:
+            raise RuntimeError(step)
+    monkeypatch.setattr(secret_key, "_checkpoint", checkpoint)
+
+def _crash(tmp_path, request, engine_kind, monkeypatch, step):
+    settings, _data, factory, _decision = _store(tmp_path, request, engine_kind)
+    path = Path(settings.data_dir) / "keys" / "secrets.key"
+    with factory() as db:
+        _save(db, settings, value=CANARY)
+        db.commit()
+        before = db.scalar(select(Secret)).token
+        check = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        original = path.read_bytes()
+    _stop(monkeypatch, step)
+    with factory() as db:
+        with pytest.raises(RuntimeError, match=f"^{step}$"):
+            kept = secret_store.make_new_key(db, settings, ACTOR)
+            db.commit()
+            secret_store.finish_new_key(settings, kept)
+        db.rollback()
+    monkeypatch.setattr(secret_key, "_checkpoint", lambda _name: None)
+    old = original.splitlines()[0]
+    published = path.read_bytes().splitlines()
+    if step == "pair-temp":
+        assert path.read_bytes() == original
+    elif step == "single-renamed":
+        assert len(published) == 1 and published != [old]
+    else:
+        assert len(published) == 2 and published[1] == old
+    assert path.stat().st_mode & 0o777 == 0o600
+    with factory() as db:
+        token = db.scalar(select(Secret)).token
+        sealed = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        if step in {"single-temp", "single-renamed"}:
+            assert token != before and sealed != check
+        else:
+            assert token == before and sealed == check
+        assert CANARY not in token and CANARY not in sealed
+        decision = secret_store.start(db, settings)
+        db.commit()
+        assert decision.state == "ready" and _open(db, settings) == CANARY
+    return settings, factory, path, published
+
+@pytest.mark.parametrize("step", FILE_STEPS)
+def test_a_crash_while_the_key_file_is_written_leaves_a_key_that_opens(tmp_path, request, monkeypatch, step):
+    _crash(tmp_path, request, "sqlite", monkeypatch, step)
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+@pytest.mark.parametrize("step", ROW_STEPS)
+def test_a_crash_before_the_new_ciphertext_is_committed_keeps_the_old(
+        tmp_path, request, engine_kind, monkeypatch, step):
+    _crash(tmp_path, request, engine_kind, monkeypatch, step)
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_paused_rotation_keeps_the_next_one_waiting(tmp_path, request, engine_kind, monkeypatch):
+    """The next rotation does not re-encrypt until the paused one has committed and finished."""
+    settings, _data, factory, _decision = _store(tmp_path, request, engine_kind)
+    path = Path(settings.data_dir) / "keys" / "secrets.key"
+    with factory() as db:
+        _save(db, settings, value=CANARY)
+        db.commit()
+    monkeypatch.setattr(secret_key, "LOCK_WAIT", 30.0)
+    paused, release = threading.Event(), threading.Event()
+    second_waiting, second_rows = threading.Event(), threading.Event()
+    seen = {"rows": 0, "first": False}
+    seen_lock = threading.Lock()
+    def stop(step):
+        if step == "waiting" and seen["first"]:
+            second_waiting.set()
+            return
+        if step != "rows":
+            return
+        with seen_lock:
+            seen["rows"] += 1
+            which = seen["rows"]
+        if which == 1:
+            seen["first"] = True
+            paused.set()
+            assert release.wait(30)
+            return
+        second_rows.set()
+    monkeypatch.setattr(secret_key, "_checkpoint", stop)
+    errors = []
+    def rotate():
+        try:
+            with factory() as db:
+                kept = secret_store.make_new_key(db, settings, ACTOR)
+                db.commit()
+                secret_store.finish_new_key(settings, kept)
+        except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+            errors.append(exc)
+    first = threading.Thread(target=rotate)
+    second = threading.Thread(target=rotate)
+    first.start()
+    assert paused.wait(30)
+    second.start()
+    assert second_waiting.wait(30)
+    assert not second_rows.is_set()
+    release.set()
+    first.join(30)
+    second.join(30)
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert len(path.read_bytes().splitlines()) == 1
+    with factory() as db:
+        assert _open(db, settings) == CANARY
+        assert db.scalar(select(func.count()).select_from(Audit).where(Audit.action == "secrets.key_created")) == 2
+
+def test_a_refused_write_during_rotation_is_the_fixed_refusal(tmp_path, request, monkeypatch):
+    """A filesystem refusal while publishing the pair does not replace the key file."""
+    settings, _data, factory, _decision = _store(tmp_path, request, "sqlite")
+    path = Path(settings.data_dir) / "keys" / "secrets.key"
+    original = path.read_bytes()
+    def denied(*_args, **_kwargs):
+        raise PermissionError(13, "denied")
+    monkeypatch.setattr(secret_key, "_publish_at", denied)
+    with factory() as db:
+        with pytest.raises(secret_store.Refused) as refused:
+            secret_store.make_new_key(db, settings, ACTOR)
+        assert str(refused.value) == secret_store.LOCKED
+    assert path.read_bytes() == original
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_failed_reencryption_puts_every_saved_token_back(tmp_path, request, engine_kind, monkeypatch):
+    """A failure on the second saved key commits neither row. Opening afterwards is not the proof."""
+    settings, _data, factory, _decision = _store(tmp_path, request, engine_kind)
+    real = secret_key.rotate_token
+    with factory() as db:
+        _save(db, settings, owner_id="one", value=CANARY)
+        _save(db, settings, owner_id="two", value=CANARY + "-b")
+        db.commit()
+        before = {row.owner_id: row.token for row in db.scalars(select(Secret))}
+        check = db.get(Setting, secret_store.CHECK_KEY).value["token"]
+        seen = {"n": 0}
+        def wrapped(token, key_path):
+            seen["n"] += 1
+            if seen["n"] == 2:
+                db.flush()
+                raise secret_key.KeyUnavailable()
+            return real(token, key_path)
+        monkeypatch.setattr(secret_key, "rotate_token", wrapped)
+        with pytest.raises(secret_store.Refused) as refused:
+            secret_store.make_new_key(db, settings, ACTOR)
+        assert str(refused.value) == secret_store.LOCKED and seen["n"] == 2
+        held = {row.owner_id: row.token for row in db.scalars(select(Secret))}
+        assert held["one"] != before["one"] and held["two"] == before["two"]
+        db.rollback()
+    with factory() as db:
+        restored = {row.owner_id: row.token for row in db.scalars(select(Secret))}
+        assert restored == before
+        assert db.get(Setting, secret_store.CHECK_KEY).value["token"] == check
+        assert len((Path(settings.data_dir) / "keys" / "secrets.key").read_bytes().splitlines()) == 2
 
 def _source(client, headers, name, **extra):
     body = {"provider": "nextdns", "name": name, "config": {"profile_id": "abc123"},
@@ -47,12 +234,154 @@ def _source(client, headers, name, **extra):
     body.update(extra)
     return client.post("/api/integrations", headers=headers, json=body)
 
-
 def _model(client, headers):
     body = {"endpoint": "https://llm.example/v1", "model": "local/reasoner", "secret_ref": "", "trace": "off",
             "timeout_seconds": 30, "credential": "stored", "key_action": "replace", "api_key": CANARY}
     return client.put("/api/model", headers=headers, json=body)
 
+def _write(path, keys):
+    path.write_bytes(b"".join(key + b"\n" for key in keys))
+    path.chmod(0o600)
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_making_a_new_key_leaves_one_line_and_the_old_line_cannot_read(tmp_path, request, engine_kind):
+    """The committed ciphertext opens with the new line only. The record names the generated key and nothing else."""
+    app, data = _app(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        key = data / "keys" / "secrets.key"
+        old, before = key.read_bytes().splitlines()[0], _rows(app)[0]
+        made = _post(client, ROTATE, headers, None)
+        assert made.status_code == 200, made.text
+        assert CANARY not in made.text and made.json()["source"] == "generated" and made.json()["count"] == 1
+        new = key.read_bytes().splitlines()
+        assert len(new) == 1 and new[0] != old and new[0].decode() not in made.text
+        assert key.stat().st_mode & 0o777 == 0o600
+        tokens, check = _rows(app)
+        assert tokens != before and CANARY.encode() in Fernet(new[0]).decrypt(tokens[0].encode())
+        with pytest.raises(InvalidToken):
+            Fernet(old).decrypt(tokens[0].encode())
+        with pytest.raises(InvalidToken):
+            Fernet(old).decrypt(check.encode())
+        assert secret_key.unseal(check.encode(), key) == secret_store.CHECK_PLAIN
+        record = _audit(app, "secrets.key_created")
+        assert record == {"actor": _user(app), "details": {"source": "generated"}}
+        assert CANARY not in json.dumps(record)
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_an_operator_file_is_reencrypted_and_never_written(tmp_path, request, engine_kind):
+    """The server file, including a link to it, stays byte for byte. A generated key and a single line are refused."""
+    made = tmp_path / "made"
+    made.mkdir()
+    plain, data = _app(made, request, engine_kind)
+    with TestClient(plain) as client:
+        key = data / "keys" / "secrets.key"
+        before = key.read_bytes()
+        refused = _post(client, REENCRYPT, live_signin(client), None)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.OWN_KEY
+        assert key.read_bytes() == before and len(before.splitlines()) == 1
+    new, old = Fernet.generate_key(), Fernet.generate_key()
+    target, link = tmp_path / "held.key", tmp_path / "server.key"
+    _write(target, [new, old])
+    link.symlink_to(target)
+    held, inode = target.read_bytes(), target.stat().st_ino
+    root = tmp_path / "operator"
+    root.mkdir()
+    app, _data = _app(root, request, engine_kind, secret_key_file=str(link))
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        refused = _post(client, ROTATE, headers, None)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.SERVER_ROTATE
+        assert CANARY not in refused.text
+        assert target.read_bytes() == held and target.stat().st_ino == inode and link.is_symlink()
+        done = _post(client, REENCRYPT, headers, None)
+        assert done.status_code == 200, done.text
+        assert CANARY not in done.text and new.decode() not in done.text and old.decode() not in done.text
+        assert target.read_bytes() == held and target.stat().st_ino == inode and link.is_symlink()
+        tokens, check = _rows(app)
+        assert CANARY.encode() in Fernet(new).decrypt(tokens[0].encode())
+        with pytest.raises(InvalidToken):
+            Fernet(old).decrypt(tokens[0].encode())
+        with pytest.raises(InvalidToken):
+            Fernet(old).decrypt(check.encode())
+        record = _audit(app, "secrets.reencrypted")
+        assert record == {"actor": _user(app), "details": {"source": "server"}}
+        broken = b"not-a-key\n"
+        target.write_bytes(broken)
+        target.chmod(0o600)
+        refused = _post(client, REENCRYPT, headers, None)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DAMAGED, refused.text
+        assert target.read_bytes() == broken and link.is_symlink() and _rows(app)[0] == tokens
+    alone = tmp_path / "one.key"
+    _write(alone, [Fernet.generate_key()])
+    snapshot = alone.read_bytes()
+    one_dir = tmp_path / "one"
+    one_dir.mkdir()
+    one, _data = _app(one_dir, request, engine_kind, secret_key_file=str(alone))
+    with TestClient(one) as client:
+        refused = _post(client, REENCRYPT, live_signin(client), None)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.NEED_BOTH
+        assert alone.read_bytes() == snapshot
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_member_the_portal_a_missing_token_the_demo_and_a_wrong_origin_change_nothing(
+        tmp_path, request, engine_kind):
+    """Rotate and re-encrypt stay as they were for those callers. The demo refuses both."""
+    app, _data = _app(tmp_path, request, engine_kind, public_url="http://console.test",
+                      portal_url="http://portal.test")
+    with TestClient(app, base_url="http://console.test") as desk, \
+            TestClient(app, base_url="http://portal.test") as portal:
+        admin = live_signin(desk)
+        assert _source(desk, admin, "Office DNS").status_code == 201
+        before, changes = _rows(app), _changes(app)
+        key = Path(secret_store.key_path(app.state.settings)).read_bytes()
+        seed_live_member(app)
+        callers = (
+            (portal, live_signin(portal, LIVE_MEMBER)),
+            (portal, live_signin(portal, LIVE_ADMIN)),
+            (desk, {}),
+            (desk, {**admin, "Origin": "https://evil.example"}),
+        )
+        calls = ((ROTATE, None), (REENCRYPT, None))
+        for client, headers in callers:
+            for path, body in calls:
+                refused = _post(client, path, headers, body)
+                assert refused.status_code == 403 and CANARY not in refused.text
+        assert _rows(app) == before and _changes(app) == changes
+        assert Path(secret_store.key_path(app.state.settings)).read_bytes() == key
+    demo = create_app(Settings(mode="demo", database_url="sqlite:///:memory:", public_url="http://testserver",
+                               cookie_secure=False))
+    with TestClient(demo) as client:
+        headers = signin(client)
+        for path, body in ((ROTATE, None), (REENCRYPT, None)):
+            refused = _post(client, path, headers, body)
+            assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DEMO
+            assert CANARY not in refused.text
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_damaged_key_file_is_left_where_it_is(tmp_path, request, engine_kind):
+    """Make a new key stops before the commit, and says to move the file away."""
+    app, data = _app(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        path = data / "keys" / "secrets.key"
+        held = b"not-a-key\n"
+        path.write_bytes(held)
+        path.chmod(0o600)
+        before = _rows(app)
+        refused = _post(client, ROTATE, headers, None)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_key.DAMAGED
+        assert CANARY not in refused.text
+        assert path.read_bytes() == held and _rows(app) == before
+        assert list(path.parent.glob(".secrets.key.new")) == []
+
+def _identity(app, owner_id):
+    with app.state.session_factory() as db:
+        row = db.scalar(select(Secret).where(Secret.owner_id == owner_id))
+        return row.revision, row.updated_at, row.updated_by
 
 def _replace(client, headers, saved, value):
     return client.put(f"/api/integrations/{saved['id']}", headers=headers, json={
@@ -60,6 +389,134 @@ def _replace(client, headers, saved, value):
         "credential": "stored", "key_action": "replace", "api_key": value,
         "expected_secret_revision": saved["credential"]["revision"]})
 
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_save_that_waits_out_a_rotation_says_the_key_is_busy(tmp_path, request, engine_kind, monkeypatch):
+    """A save blocked by a rotation is asked to wait. It is not told to restore the key file."""
+    app, _data = _app(tmp_path, request, engine_kind)
+    monkeypatch.setattr(secret_key, "LOCK_WAIT", 0.3)
+    paused, release = threading.Event(), threading.Event()
+    def stop(step):
+        if step == "rows":
+            paused.set()
+            assert release.wait(30)
+    monkeypatch.setattr(secret_key, "_checkpoint", stop)
+    errors = []
+    def rotate():
+        try:
+            with app.state.session_factory() as db:
+                kept = secret_store.make_new_key(db, app.state.settings, ACTOR)
+                db.commit()
+                secret_store.finish_new_key(app.state.settings, kept)
+        except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+            errors.append(exc)
+        finally:
+            secret_store.end_rotation()
+    worker = threading.Thread(target=rotate)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        worker.start()
+        try:
+            assert paused.wait(30)
+            refused = _source(client, headers, "During")
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["detail"] == secret_key.BUSY
+            assert secret_store.LOCKED not in refused.text
+        finally:
+            release.set()
+            worker.join(30)
+    assert errors == []
+
+def test_a_refused_lock_uses_the_lock_sentence(tmp_path, request, monkeypatch):
+    """A lock the system will not grant is not the same sentence as a missing key file."""
+    settings, _data, factory, _decision = _store(tmp_path, request, "sqlite")
+    def boom(*_args, **_kwargs):
+        raise secret_key.KeyRefused()
+    monkeypatch.setattr(secret_key, "hold_for_rotation", boom)
+    with factory() as db:
+        with pytest.raises(secret_store.Refused) as refused:
+            secret_store.hold_save(db, settings)
+        assert str(refused.value) == secret_key.LOCK_REFUSED
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_file_step_that_fails_after_commit_does_not_say_nothing_was_saved(
+        tmp_path, request, engine_kind, monkeypatch):
+    """The rows are committed. The answer says the old key is still in the file."""
+    app, data = _app(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        key = data / "keys" / "secrets.key"
+        before = _rows(app)[0]
+        def boom(*_args, **_kwargs):
+            raise secret_key.KeyBusy()
+        monkeypatch.setattr(secret_key, "finish_rotation", boom)
+        made = _post(client, ROTATE, headers, None)
+        assert made.status_code == 200, made.text
+        assert made.json()["note"] == secret_store.ROTATE_NOTE
+        assert "Nothing new was saved" not in made.text and CANARY not in made.text
+        assert len(key.read_bytes().splitlines()) == 2
+        tokens, _check = _rows(app)
+        assert tokens != before and made.json()["count"] == 1
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_failed_commit_does_not_drop_the_old_key(tmp_path, request, engine_kind, monkeypatch):
+    """Finish runs after the commit. A commit that fails leaves the pair and the old ciphertext."""
+    app, data = _app(tmp_path, request, engine_kind)
+    original = Session.commit
+    def commit(self):
+        pending = any(isinstance(obj, Audit) and obj.action == "secrets.key_created" for obj in self.new)
+        if pending:
+            raise RuntimeError("commit failed")
+        return original(self)
+    monkeypatch.setattr(Session, "commit", commit)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = live_signin(client)
+        made_source = _source(client, headers, "Office DNS")
+        assert made_source.status_code == 201, made_source.text
+        key = data / "keys" / "secrets.key"
+        before = _rows(app)[0]
+        old = key.read_bytes().splitlines()[0]
+        refused = _post(client, ROTATE, headers, None)
+        assert refused.status_code == 500
+        assert CANARY not in refused.text
+        lines = key.read_bytes().splitlines()
+        kept_pair = len(lines) == 2 and lines[1] == old
+        assert kept_pair
+        assert _rows(app)[0] == before
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_rotation_keeps_the_revision_and_the_old_form_still_replaces(tmp_path, request, engine_kind):
+    """Re-encryption does not change who saved a key, or when. That form can still replace it."""
+    app, _data = _app(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = _source(client, headers, "Office DNS")
+        assert saved.status_code == 201, saved.text
+        body = saved.json()
+        stamp = _identity(app, body["id"])
+        made = _post(client, ROTATE, headers, None)
+        assert made.status_code == 200, made.text
+        assert _identity(app, body["id"]) == stamp
+        replaced = _replace(client, headers, body, CANARY + "-b")
+        assert replaced.status_code == 200, replaced.text
+        assert _identity(app, body["id"])[0] != stamp[0]
+    held = tmp_path / "held.key"
+    _write(held, [Fernet.generate_key(), Fernet.generate_key()])
+    root = tmp_path / "operator"
+    root.mkdir()
+    operator, _data = _app(root, request, engine_kind, secret_key_file=str(held))
+    with TestClient(operator) as client:
+        headers = live_signin(client)
+        saved = _source(client, headers, "Office DNS")
+        assert saved.status_code == 201, saved.text
+        body = saved.json()
+        stamp = _identity(operator, body["id"])
+        again = _post(client, REENCRYPT, headers, None)
+        assert again.status_code == 200, again.text
+        assert _identity(operator, body["id"]) == stamp
+        replaced = _replace(client, headers, body, CANARY + "-c")
+        assert replaced.status_code == 200, replaced.text
+        assert _identity(operator, body["id"])[0] != stamp[0]
 
 def _outside(path, monkeypatch):
     """Hold the key on another thread, before it has written a row, until ``release`` is set."""
@@ -87,7 +544,6 @@ def _outside(path, monkeypatch):
     thread.start()
     assert held.wait(30)
     return release, waiting, thread
-
 
 @pytest.mark.parametrize("engine_kind", ENGINES)
 def test_a_typed_save_holds_until_its_commit(tmp_path, request, engine_kind, monkeypatch):
@@ -153,7 +609,6 @@ def test_a_typed_save_holds_until_its_commit(tmp_path, request, engine_kind, mon
         saver.join(30)
         rotator.join(30)
 
-
 def test_a_row_that_appears_while_a_save_waits_is_a_conflict(tmp_path, request, monkeypatch):
     """The save that waited records no row. The one that committed keeps its revision."""
     settings, _data, factory, _decision = _store(tmp_path, request, "sqlite")
@@ -204,7 +659,6 @@ def test_a_row_that_appears_while_a_save_waits_is_a_conflict(tmp_path, request, 
     with factory() as db:
         row = db.scalar(select(Secret).where(Secret.owner_id == "signing"))
         assert row.revision == revisions[0]
-
 
 @pytest.mark.parametrize("which", ["new", "edit", "model"])
 def test_a_save_holds_the_key_before_it_locks_a_row(tmp_path, monkeypatch, which):
