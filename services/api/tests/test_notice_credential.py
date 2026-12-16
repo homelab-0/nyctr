@@ -567,6 +567,28 @@ def test_an_unusable_key_refuses_an_address_change_and_still_removes(tmp_path, r
 
 
 @BOTH
+def test_an_unusable_key_can_be_replaced_and_moved_together(tmp_path, request, kind):
+    """Typing a new key can change the address in the same save. The old key is not kept."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        saved = client.put("/api/notices", headers=headers, json=_body(origin))
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["credential"]["revision"]
+        with app.state.session_factory() as db:
+            row = db.scalar(select(Secret))
+            assert row is not None
+            row.token = "gAAAAA" + "x" * 80
+            db.commit()
+        replaced = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/moved", "credential": "stored", "key_action": "replace", "secret_ref": "",
+            "api_key": OTHER, "expected_secret_revision": revision})
+        assert replaced.status_code == 200, replaced.text
+        assert replaced.json()["credential"]["problem"] is None
+        assert KEY not in replaced.text and OTHER not in replaced.text
+        with app.state.session_factory() as db:
+            assert db.get(Setting, notices.KEY).value["target"] == f"{origin}/moved"
+
+
+@BOTH
 def test_replace_between_open_and_revision_read(tmp_path, request, kind, monkeypatch):
     """A replace that commits as the key opens must not send the key that was just replaced."""
     with _desk(tmp_path, request, kind, [204, 204]) as (server, origin, app, client, headers):
