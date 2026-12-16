@@ -736,6 +736,7 @@ describe('integrations add capabilities', () => {
     await interaction.type(within(dialog).getByLabelText(/^Connection name/), 'Branch resolver');
     await interaction.type(within(dialog).getByLabelText(/^Address/), 'https://resolver.example');
     await interaction.type(within(dialog).getByLabelText(/^Hours to read/), '12');
+    await interaction.click(within(dialog).getByRole('radio', { name: 'Use a server secret' }));
     await interaction.type(
       within(dialog).getByLabelText(/^Credential environment reference/),
       'NYCTR_CONNECTOR_SECRET_BRANCH',
@@ -756,6 +757,8 @@ describe('integrations add capabilities', () => {
       name: 'Branch resolver',
       config: { base_url: 'https://resolver.example', lookback_hours: 12 },
       secret_ref: 'NYCTR_CONNECTOR_SECRET_BRANCH',
+      credential: 'server',
+      key_action: 'keep',
     });
   });
 });
@@ -1004,6 +1007,8 @@ describe('editing a saved source', () => {
       name: resolver.name,
       config: { base_url: 'https://resolver.example/api', lookback_hours: 6 },
       secret_ref: 'NYCTR_CONNECTOR_SECRET_RESOLVER',
+      credential: 'server',
+      key_action: 'keep',
     });
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Edit' }));
   });
@@ -1174,5 +1179,341 @@ describe('removing a saved source', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Remove source' });
     expect(await within(dialog).findByText(notice)).toBeDefined();
     expect(within(dialog).getByLabelText(/^Type/)).toBeDefined();
+  });
+});
+
+/** A fabricated source with a typed key saved. The page only ever learns that it exists. */
+const typed: Integration = {
+  ...connection,
+  secret_ref: '',
+  credential: {
+    source: 'stored',
+    saved: true,
+    saved_at: '2026-11-03T10:00:00Z',
+    saved_by: 'test-user',
+    revision: 'rev-1',
+    problem: null,
+  },
+};
+const CANARY = 'canary-key-0000-fabricated';
+
+/** Finds the one request of a kind that the page sent. */
+const sentBody = (fetchMock: ReturnType<typeof vi.fn>, method: string) => {
+  const call = fetchMock.mock.calls.find(([, options]) => options?.method === method)!;
+  return JSON.parse(String(call[1].body));
+};
+
+describe('typing a source key', () => {
+  const openEdit = async (source: Integration = typed, save?: () => Promise<Response>) => {
+    const opened = await openIntegrations({ source, save });
+    await opened.interaction.click(screen.getByRole('button', { name: 'Edit' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edit source' });
+    return { ...opened, dialog };
+  };
+  const openCreate = async () => {
+    const opened = await openIntegrations();
+    await opened.interaction.click(screen.getByRole('button', { name: /Add connection/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Connect a source' });
+    await opened.interaction.type(within(dialog).getByLabelText(/^Connection name/), 'Office DNS');
+    await opened.interaction.type(within(dialog).getByLabelText(/^Profile/), 'abc123');
+    return { ...opened, dialog };
+  };
+
+  it('offers the choice, defaults to typing, and keeps the field write-only', async () => {
+    const { dialog } = await openCreate();
+    const group = within(dialog).getByRole('group', {
+      name: /Where the connection key comes from/,
+    });
+    expect(within(group).getByRole('radio', { name: 'Type the key' })).toHaveProperty(
+      'checked',
+      true,
+    );
+    const field = within(dialog).getByLabelText(/^Key/) as HTMLInputElement;
+    expect(field.type).toBe('password');
+    expect(field.autocomplete).toBe('new-password');
+    expect(field.value).toBe('');
+    expect(within(dialog).queryByLabelText(/^Credential environment reference/)).toBeNull();
+  });
+
+  it('sends a typed key once, with no revision for a new source, and keeps it out of storage', async () => {
+    const { dialog, fetchMock, interaction } = await openCreate();
+    await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save connection/ }));
+    await screen.findByText(/Connection saved/);
+    expect(sentBody(fetchMock, 'POST')).toEqual({
+      provider: 'nextdns',
+      name: 'Office DNS',
+      config: { profile_id: 'abc123' },
+      secret_ref: '',
+      credential: 'stored',
+      key_action: 'replace',
+      api_key: CANARY,
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.body.innerHTML).not.toContain(CANARY);
+    expect(window.location.href).not.toContain(CANARY);
+    for (const store of [window.localStorage, window.sessionStorage])
+      expect(JSON.stringify({ ...store })).not.toContain(CANARY);
+  });
+
+  it('starts every new form with an empty key field after a change of choice, cancel or leaving', async () => {
+    const { dialog, interaction } = await openCreate();
+    await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
+    await interaction.click(within(dialog).getByRole('radio', { name: 'Use a server secret' }));
+    await interaction.click(within(dialog).getByRole('radio', { name: 'Type the key' }));
+    expect(within(dialog).getByLabelText(/^Key/)).toHaveProperty('value', '');
+    await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await interaction.click(screen.getByRole('button', { name: /Add connection/ }));
+    const again = await screen.findByRole('dialog', { name: 'Connect a source' });
+    expect(within(again).getByLabelText(/^Key/)).toHaveProperty('value', '');
+    await interaction.type(within(again).getByLabelText(/^Key/), CANARY);
+    cleanup();
+    await openIntegrations();
+    await userEvent.click(screen.getByRole('button', { name: /Add connection/ }));
+    const fresh = await screen.findByRole('dialog', { name: 'Connect a source' });
+    expect(within(fresh).getByLabelText(/^Key/)).toHaveProperty('value', '');
+    expect(document.body.innerHTML).not.toContain(CANARY);
+  });
+
+  it('clears the draft after a refused save and says why in an alert', async () => {
+    const { dialog, interaction } = await openCreate();
+    const refused = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, options) =>
+      options?.method === 'POST'
+        ? jsonResponse({ detail: 'Not saved. That value is not a key that can be saved.' }, 422)
+        : refused(input, options),
+    );
+    await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save connection/ }));
+    expect((await within(dialog).findByRole('alert')).textContent).toContain('not a key');
+    expect(within(dialog).getByLabelText(/^Key/)).toHaveProperty('value', '');
+    expect(document.body.innerHTML).not.toContain(CANARY);
+  });
+
+  it('opens a saved key as a chip with no field, and never fills one from the server', async () => {
+    const { dialog } = await openEdit();
+    expect(within(dialog).getByText('Key saved')).toBeDefined();
+    expect(within(dialog).getByText(/Saved 3 Nov 2026 by you/)).toBeDefined();
+    expect(within(dialog).queryByLabelText(/^(New key|Key)$/)).toBeNull();
+    expect(dialog.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it('keeps the saved key without sending a key or a revision', async () => {
+    const { dialog, fetchMock, interaction } = await openEdit();
+    await interaction.clear(within(dialog).getByLabelText(/^Connection name/));
+    await interaction.type(within(dialog).getByLabelText(/^Connection name/), 'Renamed');
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    await screen.findByText('Changes saved.');
+    expect(sentBody(fetchMock, 'PUT')).toEqual({
+      name: 'Renamed',
+      config: { profile_id: 'abc123' },
+      secret_ref: '',
+      credential: 'stored',
+      key_action: 'keep',
+    });
+  });
+
+  it('replaces with the revision it was shown and starts with an empty field', async () => {
+    const { dialog, fetchMock, interaction } = await openEdit();
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    const field = within(dialog).getByLabelText(/^New key/) as HTMLInputElement;
+    expect(field.value).toBe('');
+    await interaction.type(field, CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    await screen.findByText('Changes saved.');
+    expect(sentBody(fetchMock, 'PUT')).toMatchObject({
+      credential: 'stored',
+      key_action: 'replace',
+      api_key: CANARY,
+      expected_secret_revision: 'rev-1',
+    });
+  });
+
+  it('removes the key with the revision, only after a server secret is named', async () => {
+    const { dialog, fetchMock, interaction } = await openEdit();
+    await interaction.click(within(dialog).getByRole('button', { name: 'Remove key' }));
+    expect(within(dialog).getByRole('status').textContent).toMatch(/saved key will be deleted/);
+    await interaction.type(
+      within(dialog).getByLabelText(/^Credential environment reference/),
+      'NYCTR_CONNECTOR_SECRET_TEST_DNS',
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    await screen.findByText('Changes saved.');
+    expect(sentBody(fetchMock, 'PUT')).toMatchObject({
+      secret_ref: 'NYCTR_CONNECTOR_SECRET_TEST_DNS',
+      credential: 'server',
+      key_action: 'remove',
+      expected_secret_revision: 'rev-1',
+    });
+    expect(sentBody(fetchMock, 'PUT')).not.toHaveProperty('api_key');
+  });
+
+  it('reloads the source on a 409 and says it changed, with the key field empty', async () => {
+    const newer: Integration = {
+      ...typed,
+      name: 'Changed elsewhere',
+      credential: { ...typed.credential!, revision: 'rev-2' },
+    };
+    const { dialog, fetchMock, interaction } = await openEdit(typed, async () =>
+      jsonResponse({ detail: 'Someone else saved this first. Reload and try again.' }, 409),
+    );
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) =>
+      String(input) === '/api/integrations' && !options?.method
+        ? jsonResponse([newer])
+        : original(input, options),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    await interaction.type(within(dialog).getByLabelText(/^New key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    const reopened = await screen.findByRole('dialog', { name: 'Edit source' });
+    const notice = await within(reopened).findByRole('alert');
+    expect(notice.textContent).toMatch(/source changed/);
+    expect(notice.textContent).toMatch(/Nothing was saved/);
+    expect(notice.textContent).not.toMatch(/sent/);
+    // On a phone the notice is at the bottom of the form, so it takes focus and comes into view.
+    expect(notice.parentElement).toBe(document.activeElement);
+    expect(within(reopened).getByLabelText(/^Connection name/)).toHaveProperty(
+      'value',
+      'Changed elsewhere',
+    );
+    expect(within(reopened).queryByLabelText(/^New key/)).toBeNull();
+    expect(document.body.innerHTML).not.toContain(CANARY);
+    await interaction.click(within(reopened).getByRole('button', { name: 'Replace key' }));
+    await interaction.type(within(reopened).getByLabelText(/^New key/), CANARY);
+    await interaction.click(within(reopened).getByRole('button', { name: /Save changes/ }));
+    const puts = fetchMock.mock.calls.filter(([, options]) => options?.method === 'PUT');
+    expect(JSON.parse(String(puts[1][1]?.body)).expected_secret_revision).toBe('rev-2');
+  });
+
+  it('keeps the form open and says so when the reload after a 409 fails', async () => {
+    const { dialog, fetchMock, interaction } = await openEdit(typed, async () =>
+      jsonResponse({ detail: 'Someone else saved this first. Reload and try again.' }, 409),
+    );
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) =>
+      String(input) === '/api/integrations' && !options?.method
+        ? jsonResponse({ detail: 'Down' }, 500)
+        : original(input, options),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    await interaction.type(within(dialog).getByLabelText(/^New key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    expect((await within(dialog).findByRole('alert')).textContent).toMatch(/could not be loaded/);
+    expect(screen.getByRole('dialog', { name: 'Edit source' })).toBe(dialog);
+    expect(within(dialog).queryByLabelText(/^New key/)).not.toBeNull();
+    expect(within(dialog).getByLabelText(/^New key/)).toHaveProperty('value', '');
+  });
+
+  it('does not let a late 409 from a closed form replace the form that is open now', async () => {
+    const late = deferredResponse();
+    const other: Integration = { ...typed, id: 'other', name: 'Other DNS' };
+    const opened = await openIntegrations({
+      source: typed,
+      others: [other],
+      save: () => late.promise,
+    });
+    await opened.interaction.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+    let dialog = await screen.findByRole('dialog', { name: 'Edit source' });
+    await opened.interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    await opened.interaction.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await opened.interaction.click(screen.getAllByRole('button', { name: 'Edit' })[1]);
+    dialog = await screen.findByRole('dialog', { name: 'Edit source' });
+    await opened.interaction.type(within(dialog).getByLabelText(/^Connection name/), ' draft');
+    late.resolve(jsonResponse({ detail: 'Someone else saved this first.' }, 409));
+    await new Promise((done) => setTimeout(done, 50));
+    expect(within(dialog).getByLabelText(/^Connection name/)).toHaveProperty(
+      'value',
+      'Other DNS draft',
+    );
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the reason the server gave for any other 409 and keeps the form as it is', async () => {
+    const reason = 'Saved keys are locked. Restore the key file. Nothing was sent.';
+    const { dialog, fetchMock, interaction } = await openEdit(typed, async () =>
+      jsonResponse({ detail: reason }, 409),
+    );
+    const lists = () =>
+      fetchMock.mock.calls.filter(([path, o]) => path === '/api/integrations' && !o?.method).length;
+    const before = lists();
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    await interaction.type(within(dialog).getByLabelText(/^New key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    expect((await within(dialog).findByRole('alert')).textContent).toBe(reason);
+    expect(screen.getByRole('dialog', { name: 'Edit source' })).toBe(dialog);
+    expect(lists()).toBe(before);
+    expect(within(dialog).getByLabelText(/^New key/)).toHaveProperty('value', '');
+  });
+
+  it('moves keyboard focus to what replaces the button that was pressed', async () => {
+    const { dialog, interaction } = await openEdit();
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    expect(document.activeElement).toBe(within(dialog).getByLabelText(/^New key/));
+    await interaction.click(within(dialog).getByRole('button', { name: 'Keep the saved key' }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: 'Replace key' }),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Remove key' }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByLabelText(/^Credential environment reference/),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Keep the saved key' }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: 'Replace key' }),
+    );
+  });
+
+  it('closes with the close button and opens the next form with an empty key field', async () => {
+    const { dialog, interaction } = await openCreate();
+    await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: 'Close dialog' }));
+    await interaction.click(screen.getByRole('button', { name: /Add connection/ }));
+    const again = await screen.findByRole('dialog', { name: 'Connect a source' });
+    expect(within(again).getByLabelText(/^Key/)).toHaveProperty('value', '');
+  });
+
+  it('shows the saved, problem and server states on the card', async () => {
+    await openIntegrations({ source: typed });
+    expect(screen.getByText('Key saved')).toBeDefined();
+    expect(screen.queryByText(/not usable/)).toBeNull();
+    cleanup();
+    const problem = 'This saved key can’t be used. Type it again.';
+    await openIntegrations({
+      source: { ...typed, credential: { ...typed.credential!, problem } },
+    });
+    expect(screen.getByText('Key saved, but not usable')).toBeDefined();
+    expect(screen.getByText(problem)).toBeDefined();
+    cleanup();
+    await openIntegrations({
+      source: {
+        ...connection,
+        credential: { ...typed.credential!, source: 'server', saved: false },
+      },
+    });
+    expect(screen.queryByText(/Key saved/)).toBeNull();
+  });
+
+  it('never shows the id of whoever saved the key', async () => {
+    await openIntegrations({
+      source: { ...typed, credential: { ...typed.credential!, saved_by: 'u-9f3a-other' } },
+    });
+    expect(screen.getByText(/Saved 3 Nov 2026 by another administrator/)).toBeDefined();
+    expect(document.body.innerHTML).not.toContain('u-9f3a-other');
+  });
+
+  it('puts the key field next in the keyboard order after the choice', async () => {
+    const { dialog, interaction } = await openCreate();
+    const radio = within(dialog).getByRole('radio', { name: 'Type the key' });
+    radio.focus();
+    await interaction.keyboard('{ArrowDown}');
+    expect(within(dialog).getByRole('radio', { name: 'Use a server secret' })).toHaveProperty(
+      'checked',
+      true,
+    );
+    await interaction.keyboard('{ArrowUp}');
+    await interaction.tab();
+    expect(document.activeElement).toBe(within(dialog).getByLabelText(/^Key/));
   });
 });
