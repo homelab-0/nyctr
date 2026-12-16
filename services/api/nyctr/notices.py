@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http.client import HTTPConnection, HTTPSConnection
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -76,7 +76,7 @@ class Saved(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: str = ""
     secret_ref: str = ""
-    credential: str = ""
+    credential: Literal["", "stored", "server", "none"] = ""
 
 
 class PutBody(BaseModel):
@@ -706,12 +706,17 @@ def _claim(factory, now: datetime, only: frozenset[str] | None,
     return []
 
 
-def _owns(factory, notice_id: str, token: str) -> bool:
-    """True when this copy still holds the claim. A row lock is not enough."""
+def _still_current(factory, notice_id: str, token: str, read_revision: str | None) -> str:
+    """'send' when this copy holds the claim and the revision read before the open has not moved."""
     with factory() as db:
         found = db.execute(select(Notice.state, Notice.claimed_by).where(Notice.id == notice_id)).first()
+        current = notice_credential.saved_revision(db)
         db.rollback()
-    return found is not None and found.state == "sending" and found.claimed_by == token
+    if found is None or found.state != "sending" or found.claimed_by != token:
+        return "lost"
+    if current != read_revision:
+        return "moved"
+    return "send"
 
 
 def _left(factory, notice_id: str) -> str:
@@ -762,6 +767,7 @@ def _send(factory, settings: Settings, notice_id: str, clock: Callable[[], datet
         if notice is None:
             return "missing"
         saved, problem = _load(db)
+        read_revision = notice_credential.saved_revision(db)
         secret = _signing_secret(db, saved, problem)
         held = problem or (notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
                            == "stored" and not secret)
@@ -780,8 +786,11 @@ def _send(factory, settings: Settings, notice_id: str, clock: Callable[[], datet
     if secret:
         headers["X-Nyctr-Signature"] = signature(secret, body, int(utc(clock()).timestamp()))
     _pause("sending")
-    if not _owns(factory, notice_id, token):
+    ready = _still_current(factory, notice_id, token, read_revision)
+    if ready == "lost":
         return _left(factory, notice_id)
+    if ready == "moved":
+        return _finish(factory, notice_id, "restore", None, clock, token)
     try:
         status = _exchange(target, settings, body, headers)
     except Unreachable:

@@ -234,3 +234,9 @@ def metadata(db: Session, *, credential: str, secret_ref: str) -> dict:
             problem = UNUSABLE
     return {"source": "stored", "saved": True, "saved_at": utc(row["updated_at"]), "saved_by": row["updated_by"],
             "revision": row["revision"], "problem": problem}
+
+
+def saved_revision(db: Session) -> str | None:
+    """The saved key's revision, or None when notices have no saved key."""
+    row = _saved(db)
+    return None if row is None else row["revision"]

@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import contextmanager
 
 import pytest
 from conftest import live_app, live_signin
@@ -305,3 +306,113 @@ def test_the_current_card_still_saves_a_server_secret_or_sends_unsigned(tmp_path
             assert shaped.status_code == 422 and _rows(app)[0].revision == revision
     finally:
         _close(server)
+
+
+def _edit(app, **changes):
+    with app.state.session_factory() as db:
+        row = db.get(Setting, notices.KEY)
+        row.value = {**row.value, **changes}
+        db.commit()
+
+
+def _queue(app):
+    with app.state.session_factory() as db:
+        notice_id = notices._queue_test(db, app.state.settings).id
+        db.commit()
+        return notice_id
+
+
+@contextmanager
+def _desk(tmp_path, request, kind, codes):
+    server = _serve(codes)
+    try:
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        app, _data = _app(tmp_path, request, kind, origin)
+        with TestClient(app) as client:
+            yield server, origin, app, client, live_signin(client)
+    finally:
+        _close(server)
+
+
+@BOTH
+def test_an_unknown_choice_does_not_send_unsigned(tmp_path, request, kind):
+    """A choice that is not one of the three holds the notice. Only a database edit can store it."""
+    with _desk(tmp_path, request, kind, [204]) as (server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        with app.state.session_factory() as db:
+            db.delete(db.scalar(select(Secret)))
+            db.commit()
+        _edit(app, credential="Stored")
+        _queue(app)
+        notices.deliver_due(app.state.session_factory, app.state.settings)
+        assert server.hits == []
+
+
+@BOTH
+def test_a_saved_row_signs_and_a_missing_row_holds(tmp_path, request, kind, monkeypatch):
+    """A secrets row wins over a server name written behind the route, and a missing row holds."""
+    monkeypatch.setenv(REFERENCE, ENV_VALUE)
+    with _desk(tmp_path, request, kind, [204, 204]) as (server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        _edit(app, credential="server", secret_ref=REFERENCE)
+        shown = client.get("/api/notices", headers=headers).json()
+        assert shown["credential"]["source"] == "stored" and shown["unsigned"] is False
+        _queue(app)
+        notices.deliver_due(app.state.session_factory, app.state.settings)
+        assert notices.verify(KEY, server.hits[0]["body"], server.hits[0]["headers"]["x-nyctr-signature"])
+        _edit(app, credential="stored", secret_ref="")
+        with app.state.session_factory() as db:
+            db.delete(db.scalar(select(Secret)))
+            db.commit()
+        _queue(app)
+        assert notices.deliver_due(app.state.session_factory, app.state.settings) == []
+        assert len(server.hits) == 1
+
+
+@BOTH
+@pytest.mark.parametrize("step", ["checked", "sending"])
+def test_a_replace_during_send_does_not_sign_with_the_old_key(tmp_path, request, kind, step):
+    """A replace that commits after the key is opened is not sent with that key."""
+    with _desk(tmp_path, request, kind, [204, 204]) as (server, origin, app, client, headers):
+        saved = client.put("/api/notices", headers=headers, json=_body(origin))
+        revision = saved.json()["credential"]["revision"]
+        _queue(app)
+        fired = []
+
+        def hook(name):
+            if name == step and not fired:
+                fired.append(name)
+                done = client.put("/api/notices", headers=headers, json=_body(
+                    origin, api_key=OTHER, expected_secret_revision=revision))
+                assert done.status_code == 200, done.text
+
+        notices.pause = hook
+        try:
+            notices.deliver_due(app.state.session_factory, app.state.settings)
+        finally:
+            notices.pause = None
+        assert fired
+        for hit in server.hits:
+            header = hit["headers"].get("x-nyctr-signature", "")
+            assert not notices.verify(KEY, hit["body"], header)
+
+
+@BOTH
+def test_a_key_that_will_not_open_at_send_holds(tmp_path, request, kind, monkeypatch):
+    """The key can be read with the setting and then fail when signing. Nothing goes out unsigned."""
+    from nyctr.secret_store import Locked as StoreLocked
+
+    monkeypatch.setenv(REFERENCE, ENV_VALUE)
+    with _desk(tmp_path, request, kind, [204]) as (server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        _edit(app, secret_ref=REFERENCE)
+        notice_id = _queue(app)
+
+        def lost(_db):
+            raise StoreLocked()
+
+        monkeypatch.setattr(notices.notice_credential, "value", lost)
+        notices.deliver_due(app.state.session_factory, app.state.settings)
+        assert server.hits == []
+        with app.state.session_factory() as db:
+            assert db.get(Notice, notice_id).state == "due"
