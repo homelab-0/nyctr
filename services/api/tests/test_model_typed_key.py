@@ -1,21 +1,24 @@
 """A typed model key: who may save it, where it may go, and what is never returned."""
 
+import asyncio
 import json
 import logging
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 from conftest import LIVE_ADMIN, LIVE_MEMBER, live_app, live_signin, seed_live_member, signin
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from test_collection_store import POSTGRES, postgres_database
 
-from nyctr import model
+from nyctr import model, model_credential
 from nyctr.config import Settings
 from nyctr.main import create_app
-from nyctr.model_credential import BOUND, RELOAD
+from nyctr.model_credential import BOUND, COPIED, NEED_REMOVE, RELOAD
 from nyctr.models import Audit, Secret, Setting
 from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
 
@@ -473,3 +476,211 @@ def test_the_canary_is_absent_from_responses_audit_activity_logs_and_the_evidenc
         assert stale.status_code == 409 and CANARY not in stale.text
         assert saved_secret(app)["revision"] == revision
         assert endpoint.requests[-1].headers["authorization"] == f"Bearer {CANARY}"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("model", "prefix-" + CANARY),
+    ("endpoint", "https://llm.example/v1/" + CANARY),
+])
+def test_a_key_contained_in_the_model_name_or_the_endpoint_is_refused(
+        tmp_path, request, engine_kind, endpoint, field, value):
+    """The key is refused when a shown field contains it, not only when the field is the key."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        refused = client.put("/api/model", headers=headers, json=typed(CANARY, **{field: value}))
+        assert refused.status_code == 422 and refused.json()["detail"] == COPIED
+        assert CANARY not in refused.text and saved_secret(app) is None
+
+
+def test_a_key_contained_in_the_secret_name_is_refused(tmp_path, request, engine_kind, endpoint):
+    """The secret name is checked the same way, including when the key is only part of it."""
+    plan = model_credential.prepare(typed(CANARY))
+    with pytest.raises(HTTPException) as error:
+        model_credential.refuse_copied(plan, "https://llm.example/v1", "local/reasoner", "name-" + CANARY)
+    assert error.value.status_code == 422 and error.value.detail == COPIED
+
+
+def test_a_key_equal_to_the_endpoint_as_typed_is_refused(tmp_path, request, engine_kind, endpoint):
+    """A trailing slash leaves the typed address different from the one that is stored."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        typed_address = "https://llm.example/v1/"
+        refused = client.put("/api/model", headers=headers, json=typed(typed_address, endpoint=typed_address))
+        assert refused.status_code == 422 and refused.json()["detail"] == COPIED
+        assert typed_address not in refused.text and saved_secret(app) is None
+
+
+def test_a_non_ascii_revision_is_the_fixed_conflict(tmp_path, request, engine_kind, endpoint):
+    """A revision that is not ASCII gets the same 409 as a stale one, and nothing is written."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = client.put("/api/model", headers=headers, json=typed(CANARY))
+        revision, before = saved.json()["credential"]["revision"], saved_secret(app)
+        bad = "é" * len(revision)
+        for body in (typed(ROTATED, revision=bad), typed(action="remove", revision=bad, credential="none")):
+            refused = client.put("/api/model", headers=headers, json=body)
+            assert refused.status_code == 409 and refused.json()["detail"] == CONFLICT
+            assert ROTATED not in refused.text and saved_secret(app) == before
+
+
+def test_nesting_past_the_limit_or_the_parser_is_refused(
+        tmp_path, request, engine_kind, endpoint, monkeypatch):
+    """Depth past the walk, and a parser that cannot finish the nest, are both unreadable."""
+    past_depth = b'{"endpoint":"https://llm.example/v1","x":' + b"[" * 20 + b"]" * 20 + b"}"
+    with pytest.raises(model_credential.Unreadable):
+        model_credential.read_object(past_depth)
+    past_parser = b'{"x":' + b"[" * 12000 + b"]" * 12000 + b"}"
+    with pytest.raises(model_credential.Unreadable):
+        model_credential.read_object(past_parser)
+
+    def crashed(*_args, **_kwargs):
+        raise RecursionError()
+
+    monkeypatch.setattr(json, "loads", crashed)
+    with pytest.raises(model_credential.Unreadable):
+        model_credential.read_object(b'{"endpoint":"https://llm.example/v1"}')
+
+
+def test_keeping_another_choice_does_not_clear_the_saved_key(tmp_path, request, engine_kind, endpoint):
+    """Switching away from a saved key has to remove it. Keep leaves the row where it is."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = client.put("/api/model", headers=headers, json=typed(CANARY))
+        revision, before = saved.json()["credential"]["revision"], saved_secret(app)
+        refused = client.put("/api/model", headers=headers, json=typed(
+            action="keep", revision=revision, credential="none"))
+        assert refused.status_code == 422 and refused.json()["detail"] == NEED_REMOVE
+        assert CANARY not in refused.text and saved_secret(app) == before
+
+
+def test_a_second_save_waits_until_the_first_has_checked_the_revision(
+        tmp_path, request, engine_kind, endpoint):
+    """The row is locked before the revision is checked, so the later save sees the new revision."""
+    app = installation(tmp_path, request, engine_kind)
+    if app.state.engine.dialect.name == "sqlite":
+        @event.listens_for(app.state.engine, "connect")
+        def _wait(connection, _record):
+            connection.execute("PRAGMA busy_timeout=8000")
+        app.state.engine.dispose()
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        saved = client.put("/api/model", headers=headers, json=typed(CANARY))
+        revision = saved.json()["credential"]["revision"]
+    entered, release = threading.Event(), threading.Event()
+    real = model_credential.write
+
+    def gated(db, settings, plan, address, actor):
+        if plan.api_key == ROTATED:
+            entered.set()
+            assert release.wait(30)
+        return real(db, settings, plan, address, actor)
+
+    def run(body, box):
+        db = app.state.session_factory()
+        try:
+            model.save(db, app.state.settings, body, "writer")
+            db.commit()
+            box.append(200)
+        except HTTPException as error:
+            db.rollback()
+            box.append(error.status_code)
+        finally:
+            db.close()
+
+    first, second = [], []
+    monkey_write = pytest.MonkeyPatch()
+    try:
+        opener = threading.Thread(target=run, args=(typed(ROTATED, revision=revision), first))
+        follower = threading.Thread(target=run, args=(
+            typed(action="remove", revision=revision, credential="none"), second))
+        monkey_write.setattr(model_credential, "write", gated)
+        opener.start()
+        assert entered.wait(30)
+        follower.start()
+        follower.join(1)
+        assert follower.is_alive()
+        release.set()
+        opener.join(30)
+        follower.join(30)
+    finally:
+        release.set()
+        monkey_write.undo()
+    assert not opener.is_alive() and not follower.is_alive()
+    assert first == [200] and second == [409]
+    assert saved_secret(app)["revision"] != revision
+
+
+def test_an_unknown_credential_still_shows_the_saved_key(tmp_path, request, engine_kind, endpoint):
+    """A secret row is reported as a saved key even when the stored choice is not one this version names."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        revision = client.put("/api/model", headers=headers, json=typed(CANARY)).json()["credential"]["revision"]
+        with app.state.session_factory() as db:
+            row = db.get(Setting, model.KEY)
+            row.value = {**row.value, "credential": "weird"}
+            db.commit()
+        shown = client.get("/api/model").json()["credential"]
+        assert shown["source"] == "stored" and shown["saved"] is True and shown["revision"] == revision
+        assert CANARY not in json.dumps(shown)
+
+
+def test_a_replace_that_moves_the_endpoint_is_what_the_next_call_uses(
+        tmp_path, request, engine_kind, endpoint, monkeypatch):
+    """A key read with its endpoint is sent there, including when the save lands before the read."""
+    app = installation(tmp_path, request, engine_kind)
+    real = model._fresh
+
+    def waiting(db, settings, given):
+        with app.state.session_factory() as other:
+            current = model.describe(other, settings)["credential"]["revision"]
+            model.save(other, settings, typed(
+                ROTATED, revision=current, endpoint="https://proxy.internal.example/v1"), "race")
+            other.commit()
+        return real(db, settings, given)
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert client.put("/api/model", headers=headers, json=typed(CANARY)).status_code == 200
+        monkeypatch.setattr(model, "_fresh", waiting)
+        assert client.post("/api/model/test", headers=headers).status_code == 200
+        sent = [(item.url.host, item.headers.get("authorization")) for item in endpoint.requests]
+        assert sent == [("proxy.internal.example", f"Bearer {ROTATED}")]
+
+
+def test_a_shorter_time_limit_is_the_one_the_call_uses(tmp_path, request, engine_kind, endpoint, monkeypatch):
+    """The call keeps the shorter of the saved limit and the one it was given."""
+    app = installation(tmp_path, request, engine_kind)
+    seen = []
+    real_timeout = httpx.Timeout
+
+    def spy(value, *args, **kwargs):
+        seen.append(value)
+        return real_timeout(value, *args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Timeout", spy)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert client.put("/api/model", headers=headers, json=typed(CANARY)).status_code == 200
+        seen.clear()
+        with app.state.session_factory() as db:
+            given = replace(model.in_force(db, app.state.settings), timeout_seconds=5)
+            asyncio.run(model.call("nyctr.test", None, given, app.state.settings, system="s", user="u", db=db))
+    assert seen[:1] == [5]
+
+
+def test_a_call_without_a_session_does_not_send_another_key(tmp_path, request, engine_kind, endpoint):
+    """No session and a blank secret name sends nothing, rather than the server's own key."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert client.put("/api/model", headers=headers, json=typed(CANARY)).status_code == 200
+        with app.state.session_factory() as db:
+            connection = model.in_force(db, app.state.settings)
+    with pytest.raises(model.Refused):
+        asyncio.run(model.call("nyctr.test", None, connection, app.state.settings, system="s", user="u"))
+    assert endpoint.requests == []
