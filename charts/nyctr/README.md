@@ -350,8 +350,10 @@ restart. It does walk the whole volume when the volume's root does not match, as
 with a volume restored from a backup or copied to a new claim. That walk adds
 group write to the key file, and Nyctr refuses a key file the group can write, so
 the console shows the saved keys as locked ("Nyctr's key file can't be read").
-Before starting the pod, set `data` and `keys` to mode 0700 and `secrets.key` to
-0600, all owned by UID 10001, and the saved keys open again.
+Before starting the pod, set the volume's root to group 10001 with mode 2770, so
+Kubernetes finds it matching and does not walk it again. Set `data` and `keys` to
+mode 0700 and `secrets.key` to 0600, all owned by UID 10001, and the saved keys
+open again.
 
 A key Secret that is missing, or lacks the named entry, does not stop the pod:
 the console starts and shows the saved keys as locked, with the sentence for a

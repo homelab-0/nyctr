@@ -53,10 +53,14 @@ to its path:
 services:
   nyctr:
     environment:
-      NYCTR_SECRET_KEY_FILE: /etc/nyctr/secrets.key
+      NYCTR_SECRET_KEY_FILE: /etc/nyctr/keys/secrets.key
     volumes:
-      - ./secrets.key:/etc/nyctr/secrets.key:ro
+      - ./keys:/etc/nyctr/keys:ro
 ```
+
+Mount the folder that holds the file, not the file itself. A single-file mount
+keeps pointing at the old file when you replace it, so a new key would not be
+seen until the container is recreated.
 
 The file must belong to UID 10001 with mode 0600 (or 0400), or to root with group
 10001 and mode 0440 (how a Kubernetes Secret is mounted). A file that belongs to
@@ -108,7 +112,9 @@ process or root, with no world access and no group or other write. Operator
 projected symlinks work; keep their directory away from untrusted writers. Do
 not put the key in the image, the database, the container's writable layer or
 `/tmp`, and do not mount tmpfs, ramfs or an emptyDir at `/var/lib/nyctr`, which
-disappear when the container is replaced. Nyctr refuses to make a key there.
+disappear when the container is replaced. Nyctr refuses to make a key in most of
+these places, but cannot always tell a disk-backed emptyDir from a lasting
+volume, so do not rely on the refusal.
 
 ### Back up as a pair, store apart
 
@@ -134,7 +140,8 @@ host, the volumes or the Nyctr process can read both the key and what it opens.
   file that still opens what is saved. Take a fresh backup of the key afterwards.
 - **A key file you provide.** Nyctr does not write it. Provide a file with the new
   key first and the old one second, choose **Re-encrypt saved keys**, then provide
-  a file with only the new key.
+  a file with only the new key. Do not save or change a key while it
+  re-encrypts. If a saved key later says it can't be used, type it again.
 
 ### Losing the key
 
@@ -146,7 +153,9 @@ you provide, that file is used again instead; give a new one if it was lost.
 
 If the old file can still be read, Nyctr keeps it: it renames it to
 `secrets.key.forgotten-<UTC time>` with mode 0600 in the same directory, so a key
-restored from the wrong backup is not lost. The activity record notes that the
+restored from the wrong backup is not lost. This applies only to a key Nyctr
+made. A key file you provide is left in place and never renamed, so keep your own
+copy of it. The activity record notes that the
 file was set aside. A damaged file is never overwritten;
 move it away yourself first. Delete the renamed file once you no longer need it.
 
