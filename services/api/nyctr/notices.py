@@ -36,7 +36,7 @@ from .config import Settings
 from .deps import admin, get_db
 from .models import AccessRequest, Lease, Notice, Observation, Setting, User, uid, utc, utcnow
 from .redact import clean
-from .secret_store import Locked, Unusable
+from .secret_store import FORGOTTEN, UNUSABLE, Locked, Unusable
 from .secret_store import Refused as StoreRefused
 from .security import audit
 
@@ -167,24 +167,36 @@ def _secret_value(name: str) -> str:
     return value
 
 
+def _forgotten(db: Session) -> bool:
+    """True after saved keys were removed and notices had been signed with one of them."""
+    row = db.get(Setting, FORGOTTEN)
+    return bool(row is not None and isinstance(row.value, dict) and row.value.get("notices") is True)
+
+
 def _load(db: Session) -> tuple[Saved, str | None]:
     """The saved address and how notices are signed, and a sentence when they cannot be used.
 
     A saved key that cannot be opened holds every notice. It is not sent unsigned, and the server's
-    named secret is not used in its place.
+    named secret is not used in its place. After the saved keys are removed, a notice that used one
+    asks for the key again.
     """
     row = db.get(Setting, KEY)
+    forgotten = _forgotten(db)
     if row is None:
-        return Saved(), None
+        return Saved(), UNUSABLE if forgotten else None
     try:
         saved = Saved.model_validate(row.value)
     except ValidationError:
         return Saved(), "The saved notice setting cannot be read, so nothing is sent."
     source = notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
     if source == "none":
-        return saved, None
+        return saved, UNUSABLE if forgotten else None
     if source == "stored":
-        return saved, notice_credential.metadata(db, credential=saved.credential, secret_ref=saved.secret_ref)["problem"]
+        problem = notice_credential.metadata(
+            db, credential=saved.credential, secret_ref=saved.secret_ref)["problem"]
+        if forgotten and problem:
+            return saved, UNUSABLE
+        return saved, problem
     if not saved.secret_ref or not SECRET_REF.fullmatch(saved.secret_ref):
         return saved, "The secret's name is not one Nyctr can read, so nothing is sent."
     value = os.environ.get(saved.secret_ref)
@@ -644,6 +656,9 @@ def _stored_target(db: Session, settings: Settings, target: str) -> str:
 
 
 def _put_setting(db: Session, saved: Saved) -> None:
+    flag = db.get(Setting, FORGOTTEN)
+    if flag is not None:
+        db.delete(flag)
     row = db.get(Setting, KEY)
     if row is None:
         db.add(Setting(key=KEY, value=saved.model_dump()))

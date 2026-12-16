@@ -308,6 +308,11 @@ def view(db: Session, integration) -> dict:
     """The credential metadata for one source. The value, its length and any fingerprint stay out."""
     row = _saved(db, integration.id)
     if row is None:
+        settings = db.info.get("settings")
+        # An empty name is how a typed key is stored. Once that row is gone, the source asks for it again.
+        if settings is not None and settings.mode != "demo" and integration.secret_ref == "":
+            return {"source": "stored", "saved": False, "saved_at": None, "saved_by": None,
+                    "revision": None, "problem": UNUSABLE}
         return {"source": "server", "saved": False, "saved_at": None, "saved_by": None,
                 "revision": None, "problem": None}
     settings = db.info.get("settings")

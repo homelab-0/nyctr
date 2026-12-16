@@ -8,9 +8,10 @@ import secrets
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import event, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from . import secret_key
 from .config import Settings
@@ -26,7 +27,11 @@ SERVER_ROTATE = ("This key comes from the server. Put the new key and the curren
                  "then re-encrypt.")
 OWN_KEY = "Nyctr made this key. Make a new key here."
 NEED_BOTH = "Put the new key on the first line and the current key on the second, then re-encrypt."
+NEED_WORD = "Type the word forget to remove every saved key."
+UNREADABLE_BODY = "That request could not be read."
+FORGOTTEN = "secrets_forgotten"
 ROTATE_NOTE = "Saved keys use the new key. The old key is still in the file; try again to remove it."
+FORGET_NOTE = "Saved keys are removed. The key file is still in place; try again to set it aside."
 OWNERS = ("integration", "model", "notices")
 VISIBLE = re.compile(r"^[\x21-\x7e]{1,4096}$")
 BINDING = re.compile(r"^[0-9a-f]{64}$")
@@ -495,3 +500,97 @@ def reencrypt(db: Session, settings: Settings, actor: str) -> None:
     path = _open_key(db, settings)
     _reencrypt(db, path)
     _record(db, actor, "secrets.reencrypted", source="server")
+
+
+def read_forget(raw: bytes) -> None:
+    """Accept only the word forget. Anything else uses a fixed sentence, and the body is not repeated."""
+    if not isinstance(raw, bytes) or len(raw) > 256:
+        raise Refused(UNREADABLE_BODY)
+    try:
+        loaded = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError):
+        raise Refused(UNREADABLE_BODY) from None
+    if type(loaded) is not dict or set(loaded) != {"confirm"} or loaded.get("confirm") != "forget":
+        raise Refused(NEED_WORD)
+
+
+def _notice_uses_server(db: Session) -> bool:
+    row = db.get(Setting, "notices")
+    if row is None or not isinstance(row.value, dict):
+        return False
+    name = row.value.get("secret_ref")
+    return isinstance(name, str) and bool(name)
+
+
+def forget(db: Session, settings: Settings, actor: str) -> None:
+    """Delete every saved key and the check token. A damaged key file stops this before anything is deleted.
+
+    The rotation hold stays until ``end_rotation``. The route calls that after the key file is retired,
+    so a save cannot commit ciphertext once this has started.
+    """
+    if settings.mode == "demo":
+        raise Refused(secret_key.DEMO)
+    path = key_path(settings)
+    if path and secret_key.file_state(path) == "damaged":
+        raise Refused(secret_key.DAMAGED)
+    if path:
+        try:
+            secret_key.hold_for_rotation(path)
+        except secret_key.KeyUnavailable as error:
+            raise _refused(error) from None
+        # The hold is taken and nothing has been deleted yet. A test stops here, before the write.
+        secret_key._checkpoint("forget-held")
+    try:
+        _forget_rows(db, settings, actor)
+    except BaseException:
+        secret_key.release_rotation()
+        raise
+
+
+def _forget_rows(db: Session, settings: Settings, actor: str) -> None:
+    """Stage the deletion. The caller commits, then retires a generated key file."""
+    counts = _owners(db)
+    db.execute(delete(Secret))
+    check = db.get(Setting, CHECK_KEY)
+    if check is not None:
+        db.delete(check)
+    if counts["notices"] and not _notice_uses_server(db):
+        flag = db.get(Setting, FORGOTTEN)
+        if flag is None:
+            db.add(Setting(key=FORGOTTEN, value={"notices": True}, updated_by=actor))
+        else:
+            flag.value = {"notices": True}
+            flag.updated_by = actor
+            flag.updated_at = utcnow()
+    _record(db, actor, "secrets.forgotten", **counts)
+
+
+def retire_generated(settings: Settings) -> bool:
+    """Set a valid generated key file aside after the saved keys are gone. A damaged file stays.
+
+    An operator file is never opened here. True means the generated file was moved aside.
+    """
+    if settings.mode == "demo" or settings.secret_key_file or not settings.data_dir:
+        return False
+    path = key_path(settings)
+    if not path:
+        return False
+    state = secret_key.file_state(path)
+    if state == "missing":
+        return False
+    if state != "ready":
+        raise Refused(secret_key.DAMAGED)
+    try:
+        secret_key.retire_key_file(path)
+    except secret_key.KeyUnavailable as error:
+        raise _refused(error) from None
+    return True
+
+
+def note_key_set_aside(db: Session) -> None:
+    """Record that the generated key file was set aside. The details stay counts plus that fact."""
+    row = db.scalar(select(Audit).where(Audit.action == "secrets.forgotten").order_by(Audit.created_at.desc()))
+    if row is None or not isinstance(row.details, dict):
+        return
+    row.details = {**row.details, "file": "set aside"}
+    flag_modified(row, "details")
