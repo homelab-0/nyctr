@@ -849,3 +849,155 @@ def test_a_waiting_notice_save_does_not_stop_another_request(tmp_path, request, 
             if saver is not None:
                 saver.join(30)
     assert outcome == [200]
+
+
+def _operator(tmp_path, request, engine_kind):
+    """An operator file with one key, and a check token sealed under that key."""
+    extra = {}
+    if engine_kind == "postgresql":
+        extra = postgres_database(request)
+        if not extra:
+            pytest.skip(f"No PostgreSQL server is named in {POSTGRES}")
+    old, new = Fernet.generate_key(), Fernet.generate_key()
+    key = tmp_path / "server.key"
+    _write(key, [old])
+    folder = tmp_path / "install"
+    folder.mkdir()
+    settings, _data, factory, decision = _ready(folder, secret_key_file=str(key), **extra)
+    assert decision.state == "ready" and decision.source == "server"
+    return settings, factory, key, new, old
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_reencrypt_waits_for_the_save_sealed_under_the_old_key(
+        tmp_path, request, engine_kind, monkeypatch):
+    """The save commits its old-key token before re-encrypt reads, so that row is sealed under the new key."""
+    settings, factory, key, new, old = _operator(tmp_path, request, engine_kind)
+    monkeypatch.setattr(secret_key, "LOCK_WAIT", 30.0)
+    sealed, release, waiting = threading.Event(), threading.Event(), threading.Event()
+
+    def stop(step):
+        if step == "sealed":
+            sealed.set()
+            assert release.wait(30)
+        elif step == "waiting" and sealed.is_set():
+            waiting.set()
+
+    monkeypatch.setattr(secret_key, "_checkpoint", stop)
+    errors = []
+
+    def save():
+        try:
+            with factory() as db:
+                _save(db, settings, owner_id="during", value=CANARY)
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+            errors.append(exc)
+
+    def reseal():
+        try:
+            with factory() as db:
+                secret_store.reencrypt(db, settings, ACTOR)
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+            errors.append(exc)
+
+    saver = threading.Thread(target=save)
+    saver.start()
+    assert sealed.wait(30)
+    _write(key, [new, old])
+    worker = threading.Thread(target=reseal)
+    worker.start()
+    assert waiting.wait(30)
+    release.set()
+    saver.join(30)
+    worker.join(30)
+    assert errors == [] and not saver.is_alive() and not worker.is_alive()
+    with factory() as db:
+        token = db.scalar(select(Secret.token).where(Secret.owner_id == "during"))
+        assert CANARY.encode() in Fernet(new).decrypt(token.encode())
+        with pytest.raises(InvalidToken):
+            Fernet(old).decrypt(token.encode())
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_save_while_reencrypt_is_open_is_the_busy_sentence(
+        tmp_path, request, engine_kind, monkeypatch):
+    """A save that arrives after the rows are read is busy, so it cannot commit an old-key token."""
+    settings, factory, key, new, old = _operator(tmp_path, request, engine_kind)
+    with factory() as db:
+        _save(db, settings, value=CANARY)
+        db.commit()
+    _write(key, [new, old])
+    monkeypatch.setattr(secret_key, "LOCK_WAIT", 0.5)
+    parked, release = threading.Event(), threading.Event()
+
+    def stop(step):
+        if step == "rows":
+            parked.set()
+            assert release.wait(30)
+
+    monkeypatch.setattr(secret_key, "_checkpoint", stop)
+    errors = []
+
+    def reseal():
+        try:
+            with factory() as db:
+                secret_store.reencrypt(db, settings, ACTOR)
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+            errors.append(exc)
+
+    worker = threading.Thread(target=reseal)
+    worker.start()
+    try:
+        assert parked.wait(30)
+        _write(key, [old])
+        with pytest.raises(secret_store.Refused) as refused:
+            with factory() as db:
+                _save(db, settings, owner_id="racer", value=CANARY)
+                db.commit()
+        assert str(refused.value) == secret_key.BUSY
+        with factory() as db:
+            assert db.scalar(select(func.count()).select_from(Secret)) == 1
+    finally:
+        _write(key, [new, old])
+        release.set()
+        worker.join(30)
+    assert errors == [] and not worker.is_alive()
+    with factory() as db:
+        token = db.scalar(select(Secret.token))
+        assert CANARY.encode() in Fernet(new).decrypt(token.encode())
+        with pytest.raises(InvalidToken):
+            Fernet(old).decrypt(token.encode())
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_refused_reencrypt_releases_the_hold(tmp_path, request, engine_kind, monkeypatch):
+    """A refusal after the hold rolls the session back, and the next save is not left waiting."""
+    settings, factory, key, new, _old = _operator(tmp_path, request, engine_kind)
+    _write(key, [new, _old])
+    monkeypatch.setattr(secret_key, "LOCK_WAIT", 1.0)
+    taken = {}
+    real_hold, real_rotate = secret_key.hold_for_rotation, secret_key.rotate_token
+
+    def watch(path):
+        taken["yes"] = True
+        real_hold(path)
+
+    def boom(_token, _path):
+        raise secret_key.KeyUnavailable()
+
+    monkeypatch.setattr(secret_key, "hold_for_rotation", watch)
+    monkeypatch.setattr(secret_key, "rotate_token", boom)
+    with factory() as db:
+        with pytest.raises(secret_store.Refused) as refused:
+            secret_store.reencrypt(db, settings, ACTOR)
+        assert str(refused.value) == secret_store.LOCKED and taken == {"yes": True}
+        db.rollback()
+    monkeypatch.setattr(secret_key, "hold_for_rotation", real_hold)
+    monkeypatch.setattr(secret_key, "rotate_token", real_rotate)
+    with factory() as db:
+        _save(db, settings, owner_id="after", value=CANARY)
+        db.commit()
+        assert _open(db, settings, owner_id="after") == CANARY
