@@ -37,6 +37,7 @@ from .deps import admin, get_db
 from .models import AccessRequest, Lease, Notice, Observation, Setting, User, uid, utc, utcnow
 from .redact import clean
 from .secret_store import Locked, Unusable
+from .secret_store import Refused as StoreRefused
 from .security import audit
 
 router = APIRouter(prefix="/api")
@@ -855,7 +856,7 @@ def get_notices(request: Request, _user=Depends(admin), db: Session = Depends(ge
     return describe(db, request.app.state.settings)
 
 
-def _save_legacy(user, db: Session, settings: Settings, body: dict):
+def _save_legacy(actor: str, db: Session, settings: Settings, body: dict):
     """An older card sends only the address and a server secret's name."""
     try:
         incoming = PutBody.model_validate(body)
@@ -865,23 +866,25 @@ def _save_legacy(user, db: Session, settings: Settings, body: dict):
         saved = save(db, settings, incoming)
     except Refused as refusal:
         raise HTTPException(422, f"Not saved. {refusal}") from None
-    audit(db, user.id, "notices.changed", KEY, secret_ref=saved.secret_ref, address=_origin(saved.target))
+    except StoreRefused as refusal:
+        raise HTTPException(409, str(refusal)) from None
+    audit(db, actor, "notices.changed", KEY, secret_ref=saved.secret_ref, address=_origin(saved.target))
     db.commit()
     return describe(db, settings)
 
 
-def _apply(db: Session, settings: Settings, user, plan: notice_credential.Plan, target: str):
+def _apply(db: Session, settings: Settings, actor: str, plan: notice_credential.Plan, target: str):
     """Store the choice and the secret together. A refusal rolls both back."""
     secret_ref = plan.secret_ref if plan.credential == "server" else ""
     saved = Saved(target=target, secret_ref=secret_ref, credential=plan.credential)
     try:
         _put_setting(db, saved)
         notice_credential.accept(db, plan)
-        notice_credential.write(db, settings, plan, user.id)
-        audit(db, user.id, "notices.changed", KEY, address=_origin(saved.target),
+        notice_credential.write(db, settings, plan, actor)
+        audit(db, actor, "notices.changed", KEY, address=_origin(saved.target),
               **notice_credential.recorded(plan.credential, plan.action))
         db.commit()
-    except (Locked, Unusable) as error:
+    except (Locked, Unusable, StoreRefused) as error:
         db.rollback()
         raise HTTPException(409, str(error)) from None
     except HTTPException:
@@ -891,8 +894,12 @@ def _apply(db: Session, settings: Settings, user, plan: notice_credential.Plan, 
 
 
 @router.put("/notices")
-async def put_notices(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
-    """Save the address and how notices are signed. A refusal does not repeat what was typed."""
+async def put_notices(request: Request, user=Depends(admin)):
+    """Save the address and how notices are signed. The save runs off this loop, on its own session.
+
+    A wait for the key file then stays on that thread, and a refusal there is still the fixed sentence.
+    """
+    from .collection import off_loop
     from .source_credential import Unreadable, read_object
 
     settings = request.app.state.settings
@@ -902,22 +909,29 @@ async def put_notices(request: Request, user=Depends(admin), db: Session = Depen
         body = read_object(await request.body())
     except Unreadable:
         raise HTTPException(422, notice_credential.UNREADABLE) from None
-    if not any(key in body for key in notice_credential.TOUCHED):
-        return _save_legacy(user, db, settings, body)
-    plan = notice_credential.prepare(body)
-    try:
-        previous = _load(db)[0].target
-        target = _stored_target(db, settings, plan.target)
-    except Refused as refusal:
-        raise HTTPException(422, f"Not saved. {refusal}") from None
-    name = body.get("secret_ref") if isinstance(body.get("secret_ref"), str) else ""
-    notice_credential.refuse_copied(plan, plan.target, target, name)
-    if plan.action != "removed":
-        notice_credential.refuse_locked_move(db, previous, target, replacing=plan.action == "replaced")
-    if plan.api_key is None:
-        notice_credential.refuse_kept_copy(db, target)
-    _apply(db, settings, user, plan, target)
-    return describe(db, settings)
+    factory = request.app.state.session_factory
+    actor = user.id
+
+    def work():
+        with factory() as db:
+            if not any(key in body for key in notice_credential.TOUCHED):
+                return _save_legacy(actor, db, settings, body)
+            plan = notice_credential.prepare(body)
+            try:
+                previous = _load(db)[0].target
+                target = _stored_target(db, settings, plan.target)
+            except Refused as refusal:
+                raise HTTPException(422, f"Not saved. {refusal}") from None
+            name = body.get("secret_ref") if isinstance(body.get("secret_ref"), str) else ""
+            notice_credential.refuse_copied(plan, plan.target, target, name)
+            if plan.action != "removed":
+                notice_credential.refuse_locked_move(db, previous, target, replacing=plan.action == "replaced")
+            if plan.api_key is None:
+                notice_credential.refuse_kept_copy(db, target)
+            _apply(db, settings, actor, plan, target)
+            return describe(db, settings)
+
+    return await off_loop(work)
 
 
 @router.post("/notices/test")

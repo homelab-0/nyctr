@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from test_collection_store import POSTGRES, postgres_database
 from test_secret_store import ACTOR, BINDING, _open, _ready, _save
 
-from nyctr import secret_key, secret_store
+from nyctr import notices, secret_key, secret_store
 from nyctr.config import Settings
 from nyctr.main import create_app
 from nyctr.models import Audit, Integration, Secret, Setting, User
@@ -421,6 +421,12 @@ def test_a_save_that_waits_out_a_rotation_says_the_key_is_busy(tmp_path, request
             assert refused.status_code == 409, refused.text
             assert refused.json()["detail"] == secret_key.BUSY
             assert secret_store.LOCKED not in refused.text
+            notice = client.put("/api/notices", headers=headers, json={
+                "target": "", "secret_ref": "", "credential": "stored", "key_action": "replace",
+                "api_key": CANARY})
+            assert notice.status_code == 409, notice.text
+            assert notice.json()["detail"] == secret_key.BUSY
+            assert secret_store.LOCKED not in notice.text
         finally:
             release.set()
             worker.join(30)
@@ -724,3 +730,65 @@ def test_a_save_holds_the_key_before_it_locks_a_row(tmp_path, monkeypatch, which
                 saver.join(30)
     assert found == ([0] if which == "new" else [])
     assert all(item in (200, 201, 409) for item in errors)
+
+
+STORED = {"target": "", "secret_ref": "", "credential": "stored", "key_action": "replace", "api_key": CANARY}
+
+
+def test_a_failed_notice_save_releases_the_hold(tmp_path, request, monkeypatch):
+    """An audit failure after the hold does not leave the key busy."""
+    app, data = _app(tmp_path, request, "sqlite")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("audit once")
+
+    monkeypatch.setattr(notices, "audit", boom)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = live_signin(client)
+        failed = client.put("/api/notices", headers=headers, json=STORED)
+        assert failed.status_code == 500 and CANARY not in failed.text
+    assert secret_key._rotation_gate.locked() is False
+    secret_key.hold_for_rotation(data / "keys" / "secrets.key")
+    secret_key.release_rotation()
+
+
+def test_a_legacy_notice_refusal_is_the_busy_sentence(tmp_path, request, monkeypatch):
+    """The older notice body returns the refusal, not an internal error."""
+    app, _data = _app(tmp_path, request, "sqlite")
+
+    def boom(*_args, **_kwargs):
+        raise secret_store.Refused(secret_key.BUSY)
+
+    monkeypatch.setattr(notices, "save", boom)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        refused = client.put("/api/notices", headers=headers, json={"target": "", "secret_ref": ""})
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_key.BUSY
+
+
+def test_a_waiting_notice_save_does_not_stop_another_request(tmp_path, monkeypatch):
+    """A status read is answered while a notice save is still waiting for the key."""
+    app, data = _app(tmp_path, None, "sqlite")
+    outcome = []
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        release, waiting, holder = _outside(data / "keys" / "secrets.key", monkeypatch)
+        saver = None
+        try:
+            def go():
+                try:
+                    outcome.append(client.put("/api/notices", headers=headers, json=STORED).status_code)
+                except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+                    outcome.append(type(exc).__name__)
+
+            saver = threading.Thread(target=go)
+            saver.start()
+            assert waiting.wait(30)
+            status = client.get("/api/secrets/status", headers=headers, timeout=2)
+            assert status.status_code == 200
+        finally:
+            release.set()
+            holder.join(30)
+            if saver is not None:
+                saver.join(30)
+    assert outcome == [200]
