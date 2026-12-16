@@ -645,9 +645,13 @@ def save(db: Session, settings: Settings, body: PutBody) -> Saved:
         raise Refused("The secret's name must start with NYCTR_NOTICE_SECRET_ and use only capital letters, "
                       "digits and underscores.")
     if notice_credential.present(db):
-        raise Refused("Remove the saved key before naming a server secret.")
-    saved = Saved(target=_stored_target(db, settings, body.target), secret_ref=secret_ref,
-                  credential="server" if secret_ref else "none")
+        if secret_ref:
+            raise Refused("Remove the saved key before naming a server secret.")
+        saved = Saved(target=_stored_target(db, settings, body.target), secret_ref="",
+                      credential="stored")
+    else:
+        saved = Saved(target=_stored_target(db, settings, body.target), secret_ref=secret_ref,
+                      credential="server" if secret_ref else "none")
     _put_setting(db, saved)
     return saved
 

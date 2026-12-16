@@ -117,8 +117,11 @@ def prepare(body: dict) -> Plan:
     credential = body.get("credential")
     if not isinstance(credential, str) or credential not in {"stored", "server", "none"}:
         raise HTTPException(422, CHOICE)
-    action = _ACTIONS.get(body.get("key_action"))
-    if not isinstance(body.get("key_action"), str) or action is None:
+    action_name = body.get("key_action")
+    if not isinstance(action_name, str):
+        raise HTTPException(422, UNREADABLE)
+    action = _ACTIONS.get(action_name)
+    if action is None:
         raise HTTPException(422, UNREADABLE)
     expected = _expected(body)
     has_key = "api_key" in body

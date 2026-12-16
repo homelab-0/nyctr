@@ -258,7 +258,7 @@ def test_the_canary_stays_out_of_responses_audit_attention_logs_and_the_evidence
 
 def test_the_current_card_still_saves_a_server_secret_or_sends_unsigned(tmp_path, request, monkeypatch):
     """The Notices card still sends only the address and the secret's name, and that still works."""
-    server = _serve([204, 204])
+    server = _serve([204, 204, 204])
     try:
         origin = f"http://127.0.0.1:{server.server_address[1]}"
         app, _data = _app(tmp_path, request, "sqlite", origin)
@@ -280,5 +280,28 @@ def test_the_current_card_still_saves_a_server_secret_or_sends_unsigned(tmp_path
             assert ENV_VALUE not in named.text and _rows(app) == []
             assert client.post("/api/notices/test", headers=headers).status_code == 200
             assert notices.verify(ENV_VALUE, server.hits[1]["body"], server.hits[1]["headers"]["x-nyctr-signature"])
+            kept = client.put("/api/notices", headers=headers, json=_body(origin))
+            assert kept.status_code == 200, kept.text
+            revision = kept.json()["credential"]["revision"]
+            moved = client.put("/api/notices", headers=headers,
+                               json={"target": f"{origin}/later", "secret_ref": ""})
+            assert moved.status_code == 200, moved.text
+            assert moved.json()["credential"]["source"] == "stored"
+            assert moved.json()["credential"]["revision"] == revision
+            assert moved.json()["unsigned"] is False
+            with app.state.session_factory() as db:
+                assert db.get(Setting, notices.KEY).value["target"].endswith("/later")
+            assert client.post("/api/notices/test", headers=headers).status_code == 200
+            assert notices.verify(KEY, server.hits[2]["body"], server.hits[2]["headers"]["x-nyctr-signature"])
+            named = client.put("/api/notices", headers=headers,
+                               json={"target": f"{origin}/later", "secret_ref": REFERENCE})
+            assert named.status_code == 422 and _rows(app)[0].revision == revision
+            cleared = client.put("/api/notices", headers=headers, json={"target": "", "secret_ref": ""})
+            assert cleared.status_code == 200 and cleared.json()["target"] == ""
+            assert cleared.json()["unsigned"] is False and _rows(app)[0].revision == revision
+            shaped = client.put("/api/notices", headers=headers, json=_body(origin, key_action=["replace"]))
+            assert shaped.status_code == 422 and KEY not in shaped.text and _rows(app)[0].revision == revision
+            shaped = client.put("/api/notices", headers=headers, json=_body(origin, key_action={"keep": True}))
+            assert shaped.status_code == 422 and _rows(app)[0].revision == revision
     finally:
         _close(server)
