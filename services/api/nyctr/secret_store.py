@@ -544,21 +544,23 @@ def forget(db: Session, settings: Settings, actor: str) -> str:
     path = key_path(settings)
     if path and secret_key.file_state(path) == "damaged":
         raise Refused(secret_key.DAMAGED)
+    # Only the generated file's folder is made again. An operator-named file keeps its refusal.
+    absent = bool(path) and not settings.secret_key_file and secret_key.file_state(path) == "missing"
     if path:
         try:
-            secret_key.hold_for_rotation(path)
+            secret_key.hold_for_rotation(path, create=not settings.secret_key_file)
         except secret_key.KeyUnavailable as error:
             raise _refused(error) from None
         # The hold is taken and nothing has been deleted yet. A test stops here, before the write.
         secret_key._checkpoint("forget-held")
     try:
-        return _forget_rows(db, settings, actor)
+        return _forget_rows(db, settings, actor, absent)
     except BaseException:
         secret_key.release_rotation()
         raise
 
 
-def _forget_rows(db: Session, settings: Settings, actor: str) -> str:
+def _forget_rows(db: Session, settings: Settings, actor: str, absent: bool = False) -> str:
     """Stage the deletion. The caller commits, then retires a generated key file."""
     counts = _owners(db)
     db.execute(delete(Secret))
@@ -573,7 +575,8 @@ def _forget_rows(db: Session, settings: Settings, actor: str) -> str:
             flag.value = {"notices": True}
             flag.updated_by = actor
             flag.updated_at = utcnow()
-    return _record(db, actor, "secrets.forgotten", **counts)
+    # A generated key file that was already gone is recorded, the way a set-aside file is.
+    return _record(db, actor, "secrets.forgotten", **counts, **({"file": "none to set aside"} if absent else {}))
 
 
 def retire_generated(settings: Settings) -> bool:
