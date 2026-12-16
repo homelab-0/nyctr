@@ -553,6 +553,9 @@ def test_persistence_makes_a_kept_claim_at_the_data_directory(helm_binary, tmp_p
     assert mount_named(manifests, "nyctr-data") == {"name": "nyctr-data", "mountPath": "/var/lib/nyctr"}
     assert volume_named(manifests, "nyctr-data")["persistentVolumeClaim"] == {"claimName": "nyctr-data"}
     assert "NYCTR_SECRET_KEY_FILE" not in environment(manifests)
+    # A claim arrives owned by root, so Nyctr is told to make its own private folder inside it.
+    assert environment(manifests)["NYCTR_DATA_DIR"]["value"] == "/var/lib/nyctr/data"
+    assert "NYCTR_DATA_DIR" not in environment(render(helm_binary, tmp_path, fixture("live-values.yaml")))
 
 
 def test_an_existing_claim_is_used_and_not_made_again(helm_binary, tmp_path):
@@ -561,6 +564,7 @@ def test_an_existing_claim_is_used_and_not_made_again(helm_binary, tmp_path):
     manifests = render(helm_binary, tmp_path, values)
     assert "PersistentVolumeClaim" not in manifests
     assert volume_named(manifests, "nyctr-data")["persistentVolumeClaim"] == {"claimName": "mine"}
+    assert environment(manifests)["NYCTR_DATA_DIR"]["value"] == "/var/lib/nyctr/data"
 
 
 def test_a_key_secret_and_a_claim_can_be_used_together(helm_binary, tmp_path):

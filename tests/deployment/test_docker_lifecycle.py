@@ -272,3 +272,28 @@ def test_a_key_file_the_operator_provides_wins_and_is_never_written(rig):
     assert rig.fingerprint(rig.keys) == "none", "Nyctr makes no key of its own beside the one it was given"
     docker("rm", "-f", console.name)
     docker("volume", "rm", "-f", provided, check=False)
+
+
+def test_a_volume_handed_over_with_group_ownership_only_still_holds_the_key(rig, tmp_path):
+    """A cluster volume with fsGroup arrives owned by root and writable by the group.
+
+    Nyctr will not keep a key in a directory someone else owns and others can write to, so the
+    chart points the data directory at a folder inside the volume that Nyctr makes private.
+    A host folder stands in for the volume, because Docker would reset a named volume's owner.
+    """
+    handed = tmp_path / "handed"
+    handed.mkdir()
+    try:
+        docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{handed}:/v", rig.image, "-c",
+               "chown 0:10001 /v && chmod 2775 /v")
+        # With the data directory at the mount itself, Nyctr refuses to keep a key there.
+        bare = rig.start(handed).wait()
+        assert bare.keys()["state"] == "unavailable"
+        docker("rm", "-f", bare.name)
+        console = rig.start(handed, extra=("-e", "NYCTR_DATA_DIR=/var/lib/nyctr/data")).wait()
+        assert console.keys()["state"] == "ready"
+        assert console.model(api_key=TYPED)[0] == 200
+        docker("rm", "-f", console.name)
+    finally:
+        docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{handed}:/v", rig.image, "-c",
+               "rm -rf /v/data /v/keys", check=False)

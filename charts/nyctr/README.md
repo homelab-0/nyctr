@@ -326,16 +326,21 @@ persistence:
 ```
 
 The Secret becomes a read-only file and the chart sets `NYCTR_SECRET_KEY_FILE`
-to it. The volume is mounted at `/var/lib/nyctr`, where the image looks. The
+to it. The volume is mounted at `/var/lib/nyctr`. The
 claim the chart makes is kept when the release is removed, because deleting it
 deletes the key. If you set both, the Secret is used and the volume stays unused
 for the key. Both are refused in demo mode.
 
-The pod runs as UID 10001 with `fsGroup: 10001`, so the volume's storage class must
-apply that group to the volume. If it does not, the directory is not writable and
-the console says Nyctr has nowhere lasting to keep its key; fix the volume's
-owner rather than running the pod as root. This chart has not been run against
-a real PersistentVolume.
+The pod runs as UID 10001 with `fsGroup: 10001`. A new volume arrives owned by
+root and writable by that group, and Nyctr will not keep a key in a directory
+it does not own and others can write to. So with `persistence.enabled` the chart
+sets `NYCTR_DATA_DIR=/var/lib/nyctr/data`, and Nyctr makes that folder inside the
+volume itself, private to UID 10001. The key is then at
+`/var/lib/nyctr/data/keys/secrets.key`. Back up the whole volume. The storage
+class must apply `fsGroup`; if it does not, the volume is not writable, and the
+console says Nyctr has nowhere lasting to keep its key. Do not run the pod as
+root to get around that. The container test covers a volume handed over this
+way, but this chart has not been run against a real PersistentVolume.
 
 With neither set, typing keys stays unavailable, and the console says Nyctr has
 nowhere lasting to keep its key. Keys that name a server secret keep working. The

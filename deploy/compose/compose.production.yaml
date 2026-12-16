@@ -42,7 +42,7 @@ services:
     volumes:
       # The key Nyctr makes for keys typed in the console. Back it up on the same
       # schedule as the database (live-data), but store it apart from it: a
-      # database backup with no key is not readable, and that is the point.
+      # database backup without this key cannot open the keys typed in the console.
       # Do not delete this volume while saved keys exist.
       - nyctr-data:/var/lib/nyctr
   database:

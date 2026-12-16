@@ -119,6 +119,12 @@ spec:
                   name: {{ .existingSecret | quote }}
                   key: {{ .key | quote }}
             {{- end }}
+            {{- if .Values.persistence.enabled }}
+            # A volume arrives owned by root and writable by the pod's group, and Nyctr will not
+            # keep a key in a directory it does not own. It makes this folder, private, itself.
+            - name: NYCTR_DATA_DIR
+              value: /var/lib/nyctr/data
+            {{- end }}
             {{- if .Values.secretKey.existingSecret }}
             # The key you provide wins. Nyctr never creates or writes it.
             - name: NYCTR_SECRET_KEY_FILE
