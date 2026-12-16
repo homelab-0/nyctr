@@ -10,7 +10,7 @@ from conftest import LIVE_ADMIN, LIVE_MEMBER, live_app, live_signin, seed_live_m
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.orm import Session
 from test_collection_store import POSTGRES, postgres_database
 from test_secret_store import ACTOR, BINDING, _open, _ready, _save
@@ -670,68 +670,93 @@ def test_a_row_that_appears_while_a_save_waits_is_a_conflict(tmp_path, request, 
         row = db.scalar(select(Secret).where(Secret.owner_id == "signing"))
         assert row.revision == revisions[0]
 
+@pytest.mark.parametrize("engine_kind", ENGINES)
 @pytest.mark.parametrize("which", ["new", "edit", "model"])
-def test_a_save_holds_the_key_before_it_locks_a_row(tmp_path, monkeypatch, which):
-    """Another connection can still write the row while this save waits for the key."""
-    app, data = _app(tmp_path, None, "sqlite")
+def test_a_save_holds_the_key_before_it_locks_a_row(tmp_path, request, monkeypatch, engine_kind, which):
+    """Another connection can still write while this save waits for the key."""
+    app, data = _app(tmp_path, request, engine_kind)
     path = data / "keys" / "secrets.key"
     errors, found = [], []
-    with TestClient(app) as client:
-        headers = live_signin(client)
-        target = None
-        if which == "edit":
-            made = client.post("/api/integrations", headers=headers, json={
-                "provider": "nextdns", "name": "Office", "config": {"profile_id": "abc123"},
-                "secret_ref": "NYCTR_CONNECTOR_SECRET_DNS"})
-            assert made.status_code == 201, made.text
-            target = made.json()
-        elif which == "model":
-            made = client.put("/api/model", headers=headers, json={
-                "endpoint": "https://llm.example/v1", "model": "local/reasoner", "secret_ref": "",
-                "trace": "off", "timeout_seconds": 30, "credential": "none", "key_action": "keep"})
-            assert made.status_code == 200, made.text
-        release, waiting, holder = _outside(path, monkeypatch)
-        saver = None
-        try:
-            def go():
-                try:
-                    if which == "new":
-                        errors.append(_source(client, headers, "During").status_code)
-                    elif which == "edit":
-                        errors.append(_replace(client, headers, target, CANARY + "-b").status_code)
-                    else:
-                        errors.append(_model(client, headers).status_code)
-                except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
-                    errors.append(type(exc).__name__)
 
-            saver = threading.Thread(target=go)
-            saver.start()
-            assert waiting.wait(30)
-            done = threading.Event()
+    def pin_during(_mapper, _connection, target):
+        # The new row's id is chosen here, so the probe can insert that same primary key.
+        if target.name == "During":
+            target.id = "during-save"
 
-            def probe():
-                try:
-                    with app.state.session_factory() as db:
+    if which == "new":
+        event.listen(Integration, "before_insert", pin_during)
+    try:
+        with TestClient(app) as client:
+            headers = live_signin(client)
+            target = None
+            if which == "edit":
+                made = client.post("/api/integrations", headers=headers, json={
+                    "provider": "nextdns", "name": "Office", "config": {"profile_id": "abc123"},
+                    "secret_ref": "NYCTR_CONNECTOR_SECRET_DNS"})
+                assert made.status_code == 201, made.text
+                target = made.json()
+            elif which == "model":
+                made = client.put("/api/model", headers=headers, json={
+                    "endpoint": "https://llm.example/v1", "model": "local/reasoner", "secret_ref": "",
+                    "trace": "off", "timeout_seconds": 30, "credential": "none", "key_action": "keep"})
+                assert made.status_code == 200, made.text
+            release, waiting, holder = _outside(path, monkeypatch)
+            saver = None
+            probe_thread = None
+            try:
+                def go():
+                    try:
                         if which == "new":
-                            found.append(db.scalar(select(func.count()).select_from(Integration)))
+                            errors.append(_source(client, headers, "During").status_code)
                         elif which == "edit":
-                            db.execute(update(Integration).where(Integration.id == target["id"]).values(name="Office"))
-                            db.commit()
+                            errors.append(_replace(client, headers, target, CANARY + "-b").status_code)
                         else:
-                            db.execute(update(Setting).where(Setting.key == "model_connection").values(
-                                updated_by="probe"))
-                            db.commit()
-                    done.set()
-                except Exception as exc:  # noqa: BLE001 - a locked row surfaces here
-                    errors.append(type(exc).__name__)
+                            errors.append(_model(client, headers).status_code)
+                    except Exception as exc:  # noqa: BLE001 - the main thread reports the worker's failure
+                        errors.append(type(exc).__name__)
 
-            threading.Thread(target=probe).start()
-            assert done.wait(8)
-        finally:
-            release.set()
-            holder.join(30)
-            if saver is not None:
-                saver.join(30)
+                saver = threading.Thread(target=go)
+                saver.start()
+                assert waiting.wait(30)
+                done = threading.Event()
+
+                def probe():
+                    try:
+                        with app.state.session_factory() as db:
+                            if which == "new":
+                                # A count is not blocked by an uncommitted insert. This insert conflicts
+                                # with the flushed row, then rolls back so the save can still store it.
+                                db.add(Integration(
+                                    id="during-save", provider="nextdns", name="During",
+                                    config={"profile_id": "abc123"}, secret_ref="", capabilities=[]))
+                                db.flush()
+                                db.rollback()
+                                found.append(0)
+                            elif which == "edit":
+                                db.execute(update(Integration).where(
+                                    Integration.id == target["id"]).values(name="Office"))
+                                db.commit()
+                            else:
+                                db.execute(update(Setting).where(Setting.key == "model_connection").values(
+                                    updated_by="probe"))
+                                db.commit()
+                        done.set()
+                    except Exception as exc:  # noqa: BLE001 - a locked row surfaces here
+                        errors.append(type(exc).__name__)
+
+                probe_thread = threading.Thread(target=probe)
+                probe_thread.start()
+                assert done.wait(8)
+            finally:
+                release.set()
+                holder.join(30)
+                if saver is not None:
+                    saver.join(30)
+                if probe_thread is not None:
+                    probe_thread.join(30)
+    finally:
+        if which == "new":
+            event.remove(Integration, "before_insert", pin_during)
     assert found == ([0] if which == "new" else [])
     assert all(item in (200, 201, 409) for item in errors)
 
@@ -770,13 +795,29 @@ def test_a_legacy_notice_refusal_is_the_busy_sentence(tmp_path, request, monkeyp
         assert refused.status_code == 409 and refused.json()["detail"] == secret_key.BUSY
 
 
-def test_a_waiting_notice_save_does_not_stop_another_request(tmp_path, monkeypatch):
-    """A status read is answered while a notice save is still waiting for the key."""
-    app, data = _app(tmp_path, None, "sqlite")
-    outcome = []
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_waiting_notice_save_does_not_stop_another_request(tmp_path, request, monkeypatch, engine_kind):
+    """A status read is answered while a notice save waits for the key on another thread."""
+    app, data = _app(tmp_path, request, engine_kind)
+    loop_thread = {}
+
+    @app.middleware("http")
+    async def remember_loop(incoming, call_next):
+        loop_thread["thread"] = threading.current_thread()
+        return await call_next(incoming)
+
+    outcome, save_thread = [], {}
     with TestClient(app) as client:
         headers = live_signin(client)
         release, waiting, holder = _outside(data / "keys" / "secrets.key", monkeypatch)
+        checkpoint = secret_key._checkpoint
+
+        def watch(step):
+            if step == "waiting":
+                save_thread["thread"] = threading.current_thread()
+            checkpoint(step)
+
+        monkeypatch.setattr(secret_key, "_checkpoint", watch)
         saver = None
         try:
             def go():
@@ -788,7 +829,9 @@ def test_a_waiting_notice_save_does_not_stop_another_request(tmp_path, monkeypat
             saver = threading.Thread(target=go)
             saver.start()
             assert waiting.wait(30)
-            status = client.get("/api/secrets/status", headers=headers, timeout=2)
+            # TestClient ignores a request timeout, so the pin is which thread waits.
+            assert save_thread["thread"] is not loop_thread["thread"]
+            status = client.get("/api/secrets/status", headers=headers)
             assert status.status_code == 200
         finally:
             release.set()
