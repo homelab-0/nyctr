@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Check, KeyRound, TriangleAlert } from 'lucide-react';
 import { useAuth } from '../auth';
 import type { SourceCredential } from '../types';
@@ -53,6 +54,17 @@ interface Props {
 export function SourceKeyFields(p: Props) {
   const saved = Boolean(p.credential?.saved);
   const typing = p.choice === 'stored' && (!saved || p.replacing);
+  // The button that was pressed goes away, so keyboard focus is moved to what replaces it.
+  const keyField = useRef<HTMLInputElement>(null);
+  const nameField = useRef<HTMLInputElement>(null);
+  const replaceButton = useRef<HTMLButtonElement>(null);
+  const [next, setNext] = useState<'key' | 'name' | 'replace' | null>(null);
+  useEffect(() => {
+    if (!next) return;
+    const target = { key: keyField, name: nameField, replace: replaceButton }[next];
+    target.current?.focus();
+    setNext(null);
+  }, [next, typing, p.choice]);
   const pick = (choice: KeyChoice) => {
     p.onReplacing(false);
     p.onDraft('');
@@ -89,7 +101,11 @@ export function SourceKeyFields(p: Props) {
               <button
                 type="button"
                 className="button secondary small"
-                onClick={() => p.onReplacing(true)}
+                ref={replaceButton}
+                onClick={() => {
+                  p.onReplacing(true);
+                  setNext('key');
+                }}
               >
                 <KeyRound size={14} />
                 Replace key
@@ -101,12 +117,20 @@ export function SourceKeyFields(p: Props) {
                 onClick={() => {
                   p.onDraft('');
                   p.onReplacing(false);
+                  setNext('replace');
                 }}
               >
                 Keep the saved key
               </button>
             )}
-            <button type="button" className="button secondary small" onClick={() => pick('server')}>
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => {
+                pick('server');
+                setNext('name');
+              }}
+            >
               Remove key
             </button>
           </div>
@@ -118,6 +142,7 @@ export function SourceKeyFields(p: Props) {
           hint="Nyctr saves it encrypted and never shows it again. To change it later, replace it."
         >
           <input
+            ref={keyField}
             type="password"
             autoComplete="new-password"
             autoCapitalize="off"
@@ -144,6 +169,7 @@ export function SourceKeyFields(p: Props) {
             hint={`${p.secretHint} It stays on the server: enter the name of its environment variable, not the secret itself.`}
           >
             <input
+              ref={nameField}
               required
               value={p.secret}
               onChange={(e) => p.onSecret(e.target.value)}
@@ -154,7 +180,14 @@ export function SourceKeyFields(p: Props) {
             />
           </Field>
           {saved && (
-            <button type="button" className="button secondary small" onClick={() => pick('stored')}>
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() => {
+                pick('stored');
+                setNext('replace');
+              }}
+            >
               Keep the saved key
             </button>
           )}

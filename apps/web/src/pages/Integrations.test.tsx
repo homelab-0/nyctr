@@ -1256,7 +1256,7 @@ describe('typing a source key', () => {
       expect(JSON.stringify({ ...store })).not.toContain(CANARY);
   });
 
-  it('clears the draft on cancel, on a change of choice, and when the page goes away', async () => {
+  it('starts every new form with an empty key field after a change of choice, cancel or leaving', async () => {
     const { dialog, interaction } = await openCreate();
     await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
     await interaction.click(within(dialog).getByRole('radio', { name: 'Use a server secret' }));
@@ -1368,7 +1368,12 @@ describe('typing a source key', () => {
     await interaction.type(within(dialog).getByLabelText(/^New key/), CANARY);
     await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
     const reopened = await screen.findByRole('dialog', { name: 'Edit source' });
-    expect((await within(reopened).findByRole('alert')).textContent).toMatch(/source changed/);
+    const notice = await within(reopened).findByRole('alert');
+    expect(notice.textContent).toMatch(/source changed/);
+    expect(notice.textContent).toMatch(/Nothing was saved/);
+    expect(notice.textContent).not.toMatch(/sent/);
+    // On a phone the notice is at the bottom of the form, so it takes focus and comes into view.
+    expect(notice.parentElement).toBe(document.activeElement);
     expect(within(reopened).getByLabelText(/^Connection name/)).toHaveProperty(
       'value',
       'Changed elsewhere',
@@ -1423,6 +1428,50 @@ describe('typing a source key', () => {
       'Other DNS draft',
     );
     expect(within(dialog).queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the reason the server gave for any other 409 and keeps the form as it is', async () => {
+    const reason = 'Saved keys are locked. Restore the key file. Nothing was sent.';
+    const { dialog, fetchMock, interaction } = await openEdit(typed, async () =>
+      jsonResponse({ detail: reason }, 409),
+    );
+    const lists = () =>
+      fetchMock.mock.calls.filter(([path, o]) => path === '/api/integrations' && !o?.method).length;
+    const before = lists();
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    await interaction.type(within(dialog).getByLabelText(/^New key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: /Save changes/ }));
+    expect((await within(dialog).findByRole('alert')).textContent).toBe(reason);
+    expect(screen.getByRole('dialog', { name: 'Edit source' })).toBe(dialog);
+    expect(lists()).toBe(before);
+    expect(within(dialog).getByLabelText(/^New key/)).toHaveProperty('value', '');
+  });
+
+  it('moves keyboard focus to what replaces the button that was pressed', async () => {
+    const { dialog, interaction } = await openEdit();
+    await interaction.click(within(dialog).getByRole('button', { name: 'Replace key' }));
+    expect(document.activeElement).toBe(within(dialog).getByLabelText(/^New key/));
+    await interaction.click(within(dialog).getByRole('button', { name: 'Keep the saved key' }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: 'Replace key' }),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Remove key' }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByLabelText(/^Credential environment reference/),
+    );
+    await interaction.click(within(dialog).getByRole('button', { name: 'Keep the saved key' }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: 'Replace key' }),
+    );
+  });
+
+  it('closes with the close button and opens the next form with an empty key field', async () => {
+    const { dialog, interaction } = await openCreate();
+    await interaction.type(within(dialog).getByLabelText(/^Key/), CANARY);
+    await interaction.click(within(dialog).getByRole('button', { name: 'Close dialog' }));
+    await interaction.click(screen.getByRole('button', { name: /Add connection/ }));
+    const again = await screen.findByRole('dialog', { name: 'Connect a source' });
+    expect(within(again).getByLabelText(/^Key/)).toHaveProperty('value', '');
   });
 
   it('shows the saved, problem and server states on the card', async () => {

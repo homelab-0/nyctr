@@ -38,6 +38,9 @@ import {
   useIntegrationDiagnostics,
 } from '../components/IntegrationDiagnostics';
 
+/** The fixed sentence the API sends when the saved key changed since the form opened. */
+const STALE = 'Someone else saved this first. Reload and try again.';
+
 /** A collection that ended without storing, in the words the card uses. Not a failed collection. */
 const LEFT_OFF: Record<string, { badge: string; notice: string }> = {
   interrupted: {
@@ -129,6 +132,11 @@ function AddIntegration({
       open.current = false;
     };
   }, []);
+  // A new error takes focus, so it is read out and is on screen at phone width.
+  const errorBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error) errorBox.current?.focus();
+  }, [error]);
   const close = () => {
     setDraft('');
     onClose();
@@ -164,7 +172,9 @@ function AddIntegration({
       onSaved();
       if (open.current) onClose();
     } catch (e) {
-      if (editing && e instanceof ApiError && e.status === 409 && onStale) {
+      // Only the stale-revision conflict reloads. The API also uses 409 for a locked key store, a
+      // source being collected and a moved address; those say their own reason and keep the form.
+      if (editing && e instanceof ApiError && e.status === 409 && e.message === STALE && onStale) {
         // Only a form that is still open reloads, and a failed reload is said, not hidden.
         if (open.current)
           await onStale().catch(
@@ -271,7 +281,11 @@ function AddIntegration({
               : 'Collection only reads. Saving records the connection; collect a snapshot afterwards. Whether Nyctr may change this source is a separate server setting.'}
           </Notice>
         )}
-        <InlineError message={error} />
+        {error && (
+          <div ref={errorBox} tabIndex={-1} className="error-focus">
+            <InlineError message={error} />
+          </div>
+        )}
         <div className="modal-actions">
           <button className="button secondary" type="button" onClick={close}>
             Cancel
@@ -490,7 +504,7 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
   const editShown = useRef<Integration | null>(null);
   editShown.current = edit;
   const changedNotice =
-    'This source changed while you were editing. The form now shows what is saved. Nothing was sent; check it and save again.';
+    'This source changed while you were editing. The form now shows what is saved. Nothing was saved; check it and save again.';
   const [removing, setRemoving] = useState<Integration | null>(null);
   // Where the keyboard goes when the removal dialog closes: its Remove button, or, once the
   // source and its card are gone, the Add connection button.
