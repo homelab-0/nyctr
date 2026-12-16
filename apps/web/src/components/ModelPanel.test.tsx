@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setCsrfToken } from '../api';
 import { mockApi } from '../test/mock-api';
-import { modelConnected, modelFixture } from '../test/model';
+import { modelConnected, modelFixture, modelWithKey } from '../test/model';
 import type { ModelConnection, ModelTest } from '../types';
 import { ModelPanel } from './ModelPanel';
 
@@ -32,6 +32,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const serverKey = (extra: Partial<ModelConnection> = {}) =>
+  modelConnected({
+    source: 'deployment',
+    secret_ref: '',
+    key: 'server',
+    credential: { ...modelConnected().credential, source: 'server' },
+    ...extra,
+  });
+
 describe('the Model card in Setup', () => {
   it('says the assistant is off when no model is connected, and what the server allows', async () => {
     open(modelFixture(), { outcome: 'reachable', status: null });
@@ -53,6 +62,7 @@ describe('the Model card in Setup', () => {
     const { calls, user } = open(modelFixture(), { outcome: 'reachable', status: null });
     await user.type(await field(/^Endpoint/), 'https://llm.example/v1');
     await user.type(await field(/^Model/), 'local/reasoner');
+    await user.click(screen.getByRole('radio', { name: 'Use a server secret' }));
     await user.type(await field(/^Name of the secret/), 'NYCTR_MODEL_SECRET_MAIN');
     const tracing = (await field(/^Tracing/)) as unknown as HTMLSelectElement;
     expect([...tracing.options].map((option) => option.text)).toEqual([
@@ -77,6 +87,8 @@ describe('the Model card in Setup', () => {
         secret_ref: 'NYCTR_MODEL_SECRET_MAIN',
         trace: 'standard',
         timeout_seconds: 30,
+        credential: 'reference',
+        key_action: 'keep',
       },
     ]);
     expect(screen.getByText('Saved here. It replaces what was set on the server.')).toBeDefined();
@@ -86,24 +98,23 @@ describe('the Model card in Setup', () => {
   });
 
   it('says where a value set on the server comes from, and that its key is the server’s', async () => {
-    open(modelConnected({ source: 'deployment', secret_ref: '', key: 'server' }), {
-      outcome: 'reachable',
-      status: null,
-    });
+    open(serverKey(), { outcome: 'reachable', status: null });
     await field(/^Endpoint/);
     expect(
       screen.getByText(/set on the server with NYCTR_AI_BASE_URL and NYCTR_AI_MODEL/),
     ).toBeDefined();
-    expect(
-      screen.getByText(/the key set on the server with NYCTR_AI_API_KEY is used/),
-    ).toBeDefined();
+    expect(screen.getByRole('radio', { name: 'Use the key set on the server' })).toHaveProperty(
+      'checked',
+      true,
+    );
+    expect(screen.getByText(/NYCTR_AI_API_KEY is sent, and only to the address/)).toBeDefined();
   });
 
   it('shows the tracing in force for a value set on the server, and saving keeps it unless another is picked', async () => {
-    const { calls, user } = open(
-      modelConnected({ source: 'deployment', secret_ref: '', key: 'server', trace: 'off' }),
-      { outcome: 'reachable', status: null },
-    );
+    const { calls, user } = open(serverKey({ trace: 'off' }), {
+      outcome: 'reachable',
+      status: null,
+    });
     const tracing = (await field(/^Tracing/)) as unknown as HTMLSelectElement;
     expect(tracing.value).toBe('off');
     expect(tracing.selectedOptions[0].text).toBe('Off: nothing extra is sent');

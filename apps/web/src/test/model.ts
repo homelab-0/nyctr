@@ -1,4 +1,13 @@
-import type { ModelConnection } from '../types';
+import type { ModelConnection, ModelCredential } from '../types';
+
+const noKey: ModelCredential = {
+  source: 'none',
+  saved: false,
+  saved_at: null,
+  saved_by: null,
+  revision: null,
+  problem: null,
+};
 
 /** A fabricated installation with no model connected, unless overridden. */
 export const modelFixture = (extra: Partial<ModelConnection> = {}): ModelConnection => ({
@@ -7,6 +16,7 @@ export const modelFixture = (extra: Partial<ModelConnection> = {}): ModelConnect
   model: '',
   secret_ref: '',
   key: 'none',
+  credential: noKey,
   trace: 'standard',
   timeout_seconds: 60,
   source: 'none',
@@ -26,6 +36,27 @@ export const modelConnected = (extra: Partial<ModelConnection> = {}) =>
     model: 'local/reasoner',
     secret_ref: 'NYCTR_MODEL_SECRET_MAIN',
     key: 'reference',
+    credential: { ...noKey, source: 'reference' },
     source: 'console',
     ...extra,
+  });
+
+/** The same connection with a key typed in the Console, saved by the given administrator. */
+export const modelWithKey = (
+  extra: Partial<ModelCredential> = {},
+  rest: Partial<ModelConnection> = {},
+) =>
+  modelConnected({
+    secret_ref: '',
+    key: 'stored',
+    credential: {
+      source: 'stored',
+      saved: true,
+      saved_at: '2026-12-10T09:30:00Z',
+      saved_by: 'admin-1',
+      revision: 'rev-1',
+      problem: null,
+      ...extra,
+    },
+    ...rest,
   });

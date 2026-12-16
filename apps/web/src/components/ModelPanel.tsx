@@ -1,8 +1,14 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { post, put, useApi } from '../api';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { ApiError, api, post, put, useApi } from '../api';
 import { failureText } from '../lib/schedule';
-import type { ModelConnection, ModelTest, TraceStyle } from '../types';
+import type { ModelConnection, ModelKeyChoice, ModelTest, TraceStyle } from '../types';
+import { ModelKeyFields } from './ModelKey';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
+
+/** The fixed sentence the API sends when the saved key changed since the card was read. */
+const STALE = 'Someone else saved this first. Reload and try again.';
+const CHANGED =
+  'This model connection changed while you were editing. The card now shows what is saved. Nothing was saved; check it and save again.';
 
 /** Each way to trace calls, in the words the list shows. `proxy` and `proxy_body` send the same request. */
 const TRACE: Record<TraceStyle, string> = {
@@ -64,8 +70,9 @@ const draftOf = (now: ModelConnection): Draft => ({
 });
 
 /**
- * Where the model is, set by an administrator. The key is never typed here: the form takes the
- * name of a secret kept on the server, and the server decides which hosts an endpoint may be on.
+ * Where the model is, set by an administrator. A key typed here goes to the server in one request
+ * and is never shown again; the card holds it only while it is being typed. The server decides
+ * which hosts an endpoint may be on.
  */
 export function ModelPanel() {
   const read = useApi<ModelConnection>('/model');
@@ -75,17 +82,67 @@ export function ModelPanel() {
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [result, setResult] = useState<ModelTest | null>(null);
+  // A typed key lives only in this state: never prefilled, never stored, and gone after a save,
+  // a failed save, a discard, a change of choice and when the card goes away.
+  const [choice, setChoice] = useState<ModelKeyChoice>('none');
+  const [replacing, setReplacing] = useState(false);
+  const [keyDraft, setKeyDraft] = useState('');
   const now = saved ?? read.data;
   useEffect(() => {
-    if (now) setDraft(draftOf(now));
+    if (!now) return;
+    setDraft(draftOf(now));
+    setChoice(now.credential.source);
+    setReplacing(false);
   }, [now]);
+  // A new error takes focus, so it is read out and is on screen at phone width.
+  const errorBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error) errorBox.current?.focus();
+  }, [error]);
   if (!now || !draft)
     return read.error ? (
       <ErrorState message={read.error} retry={read.reload} />
     ) : (
       <Loading text="Loading the model…" />
     );
-  const changed = JSON.stringify(draft) !== JSON.stringify(draftOf(now));
+  const credential = now.credential;
+  const typing = choice === 'stored' && (!credential.saved || replacing);
+  const changed =
+    JSON.stringify(draft) !== JSON.stringify(draftOf(now)) ||
+    choice !== credential.source ||
+    typing ||
+    keyDraft !== '';
+  // A saved key opens only for the address it was saved for.
+  const moved =
+    choice === 'stored' &&
+    credential.saved &&
+    !replacing &&
+    draft.endpoint.trim().replace(/\/+$/, '') !== now.endpoint;
+  const discard = () => {
+    setDraft(draftOf(now));
+    setChoice(credential.source);
+    setReplacing(false);
+    setKeyDraft('');
+    setNote(null);
+    setResult(null);
+    setError(null);
+  };
+  /** What the save sends. Replace and remove carry the revision just read; keep carries neither. */
+  const saveBody = () => {
+    const fields = { ...draft, secret_ref: choice === 'reference' ? draft.secret_ref : '' };
+    const revision = credential.revision ? { expected_secret_revision: credential.revision } : {};
+    if (choice === 'stored' && typing)
+      return {
+        ...fields,
+        credential: choice,
+        key_action: 'replace',
+        api_key: keyDraft,
+        ...revision,
+      };
+    if (choice !== 'stored' && credential.saved)
+      return { ...fields, credential: choice, key_action: 'remove', ...revision };
+    return { ...fields, credential: choice, key_action: 'keep' };
+  };
   const edit = (change: Partial<Draft>) => {
     setDraft({ ...draft, ...change });
     setNote(null);
@@ -99,11 +156,24 @@ export function ModelPanel() {
     try {
       if (kind === 'test') setResult(await post<ModelTest>('/model/test'));
       else {
-        setSaved(await put<ModelConnection>('/model', draft));
+        setSaved(await put<ModelConnection>('/model', saveBody()));
         setNote('Saved. Press Test to check that the model answers.');
       }
     } catch (e) {
-      setError(failureText(e));
+      // Only the stale-revision conflict reloads. The API also uses 409 for a locked key store and
+      // for the demo workspace; those say their own reason and keep what was typed.
+      if (kind === 'save' && e instanceof ApiError && e.status === 409 && e.message === STALE) {
+        try {
+          setSaved(await api<ModelConnection>('/model'));
+          setError(CHANGED);
+        } catch {
+          setError(
+            'This model connection changed, and the new version could not be loaded. Save again to retry.',
+          );
+        }
+      } else setError(failureText(e));
+    } finally {
+      setKeyDraft('');
     }
     setBusy(null);
   };
@@ -170,24 +240,40 @@ export function ModelPanel() {
             onChange={(e) => edit({ model: e.target.value })}
           />
         </Field>
-        <Field
-          label="Name of the secret"
-          hint={
-            'The name of a secret on the server that holds the key. It starts with NYCTR_MODEL_SECRET_. Never type the key itself here. Leave it empty if the endpoint needs no key.' +
-            (now.key === 'server'
-              ? ' Right now the key set on the server with NYCTR_AI_API_KEY is used.'
-              : '')
+        <ModelKeyFields
+          credential={credential}
+          choice={choice}
+          onChoice={(next) => {
+            setChoice(next);
+            setNote(null);
+            setResult(null);
+          }}
+          replacing={replacing}
+          onReplacing={setReplacing}
+          draft={keyDraft}
+          onDraft={setKeyDraft}
+          offerServer={
+            now.source === 'deployment' || now.key === 'server' || credential.source === 'server'
           }
-        >
-          <input
-            maxLength={120}
-            autoComplete="off"
-            spellCheck={false}
-            disabled={!now.editable}
-            value={draft.secret_ref}
-            onChange={(e) => edit({ secret_ref: e.target.value })}
-          />
-        </Field>
+          moved={moved}
+          disabled={!now.editable || busy !== null}
+          reference={
+            <Field
+              label="Name of the secret"
+              hint="The name of a secret on the server that holds the key. It starts with NYCTR_MODEL_SECRET_. Never type the key itself here."
+            >
+              <input
+                required
+                maxLength={120}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={!now.editable}
+                value={draft.secret_ref}
+                onChange={(e) => edit({ secret_ref: e.target.value })}
+              />
+            </Field>
+          }
+        />
         {/* Each field keeps its own height: the two hints are not the same length. */}
         <div className="grid2" style={{ alignItems: 'start' }}>
           <Field
@@ -242,16 +328,30 @@ export function ModelPanel() {
             >
               {busy === 'test' ? 'Testing…' : 'Test'}
             </button>
+            {changed && (
+              <button
+                className="button secondary"
+                type="button"
+                disabled={busy !== null}
+                onClick={discard}
+              >
+                Discard changes
+              </button>
+            )}
             <button
               className="button primary"
               type="submit"
-              disabled={busy !== null || !changed || !now.editable}
+              disabled={busy !== null || !changed || !now.editable || moved}
             >
               {busy === 'save' ? 'Saving…' : 'Save'}
             </button>
           </span>
         </div>
-        <InlineError message={error} />
+        {error && (
+          <div ref={errorBox} tabIndex={-1} className="model-error-focus">
+            <InlineError message={error} />
+          </div>
+        )}
         {note && <Success>{note}</Success>}
         {result &&
           (result.outcome === 'reachable' ? (
