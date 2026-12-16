@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setCsrfToken } from '../api';
 import { mockApi } from '../test/mock-api';
-import { modelFixture } from '../test/model';
+import { modelFixture, modelWithKey } from '../test/model';
 import { scheduleFixture, scheduleOff } from '../test/schedule';
 import type { AddressSeen, CollectionSchedule, Rules } from '../types';
 import Setup, { addressText } from './Setup';
@@ -45,6 +45,7 @@ function open(first: CollectionSchedule, mode: 'live' | 'demo' = 'live') {
     'GET /me/address': seen,
     'GET /presence': { items: [], enabled: false, reach_back_hours: 2 },
     'GET /notices': notices,
+    'GET /secrets/status': mode === 'demo' ? savedKeysDemo : savedKeys,
     'GET /collection': () => current,
     'PUT /collection': (body: unknown) => {
       const sent = body as { enabled: boolean; minutes: number };
@@ -63,6 +64,28 @@ function open(first: CollectionSchedule, mode: 'live' | 'demo' = 'live') {
 
 const toggle = () => screen.findByRole('switch', { name: 'Scheduled collection' });
 const interval = () => screen.getByLabelText('How often to collect') as HTMLSelectElement;
+
+/** A generated key with two saved secrets. The values are not in this answer. */
+const savedKeys = {
+  state: 'ready',
+  message: '/var/lib/nyctr/keys/secrets.key',
+  source: 'generated',
+  location: '/var/lib/nyctr/keys/secrets.key',
+  count: 2,
+  attention: '',
+  owners: { integration: 1, model: 1, notices: 0 },
+};
+
+/** The demo answer: saved keys are off, and the card offers no action. */
+const savedKeysDemo = {
+  state: 'demo',
+  message: 'Saved keys are off in the demo.',
+  source: '',
+  location: '',
+  count: 0,
+  attention: '',
+  owners: { integration: 0, model: 0, notices: 0 },
+};
 
 /** A notice setting with nothing saved, so the installation tab's notice card stays quiet. */
 const notices = {
@@ -83,6 +106,7 @@ const system = {
   'GET /me/address': seen,
   'GET /presence': { items: [], enabled: false, reach_back_hours: 2 },
   'GET /notices': notices,
+  'GET /secrets/status': savedKeys,
 };
 
 /** Holds back every later request of one kind until `release` is called. */
@@ -115,6 +139,12 @@ afterEach(() => {
 });
 
 describe('access rule in Setup', () => {
+  it('does not show saved keys beside the access rule', async () => {
+    openRule();
+    expect(await screen.findByRole('heading', { name: 'Access rule' })).toBeDefined();
+    expect(screen.queryByRole('heading', { name: 'Saved keys' })).toBeNull();
+  });
+
   /** Opens the rule tab over the fabricated rule; a save replaces it, as the server does. */
   function openRule() {
     let current = rules;
@@ -445,6 +475,13 @@ describe('access rule in Setup', () => {
 });
 
 describe('collection schedule in Setup', () => {
+  it('shows saved keys on this installation', async () => {
+    open(scheduleFixture());
+    expect(await screen.findByRole('heading', { name: 'Saved keys' })).toBeDefined();
+    expect(screen.getByText(/Nyctr made this key/)).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Make a new key' })).toBeDefined();
+  });
+
   it('shows the schedule in force and saves a new interval from the list', async () => {
     const { saved, user } = open(scheduleFixture({ source: 'default' }));
     expect((await toggle()).getAttribute('aria-checked')).toBe('true');
@@ -495,6 +532,7 @@ describe('collection schedule in Setup', () => {
       'GET /me/address': seen,
       'GET /presence': { items: [], enabled: false, reach_back_hours: 2 },
       'GET /notices': notices,
+      'GET /secrets/status': savedKeys,
       'GET /collection': scheduleFixture(),
       'PUT /collection': { __status: 403, detail: 'Administrator access required' },
     });
@@ -665,6 +703,126 @@ describe('collection schedule in Setup', () => {
     expect(await screen.findByText('NYCTR_MODE')).toBeDefined();
     expect(screen.queryByText('Automatic collection')).toBeNull();
     expect(screen.queryByText('NYCTR_COLLECT_INTERVAL_SECONDS')).toBeNull();
+  });
+});
+
+describe('saved keys on the installation tab', () => {
+  const panel = async (name: string) => {
+    const heading = await screen.findByRole('heading', { name });
+    const section = heading.closest('section');
+    if (!section) throw new Error(`missing section ${name}`);
+    return section;
+  };
+
+  it('refreshes the model and notice credentials after forget and keeps what is still being typed', async () => {
+    const connected = modelWithKey();
+    const forgottenModel = modelWithKey({
+      saved: false,
+      revision: null,
+      saved_at: null,
+      saved_by: null,
+    });
+    const notice = {
+      target: 'https://notices.example/hook',
+      secret_ref: '',
+      unsigned: false,
+      signing: 'Notices are signed.',
+      problem: null,
+      editable: true,
+      hosts: [] as string[],
+      recent: [] as unknown[],
+      credential: {
+        source: 'stored' as const,
+        saved: true,
+        saved_at: '2026-12-10T09:30:00Z',
+        saved_by: 'admin-1',
+        revision: 'rev-1',
+        problem: null,
+      },
+    };
+    const forgottenNotice = {
+      ...notice,
+      credential: {
+        ...notice.credential,
+        saved: false,
+        revision: null,
+        saved_at: null,
+        saved_by: null,
+      },
+    };
+    let forgotten = false;
+    const calls = mockApi({
+      ...system,
+      'GET /collection': scheduleFixture(),
+      'GET /model': () => (forgotten ? forgottenModel : connected),
+      'GET /notices': () => (forgotten ? forgottenNotice : notice),
+      'POST /secrets/forget': () => {
+        forgotten = true;
+        return {
+          ...savedKeys,
+          count: 0,
+          owners: { integration: 0, model: 0, notices: 0 },
+        };
+      },
+      'PUT /model': forgottenModel,
+      'PUT /notices': forgottenNotice,
+    });
+    render(<Setup params={new URLSearchParams('tab=system')} />);
+    const user = userEvent.setup();
+    const model = await panel('Model');
+    const notices = await panel('Notices');
+    const keys = await panel('Saved keys');
+    const endpoint = await within(model).findByLabelText(/^Endpoint/);
+    await waitFor(() =>
+      expect((endpoint as HTMLInputElement).value).toBe('https://llm.example/v1'),
+    );
+    const address = await within(notices).findByLabelText(/^Address/);
+    await waitFor(() =>
+      expect((address as HTMLInputElement).value).toBe('https://notices.example/hook'),
+    );
+    expect(within(model).getByText('Key saved')).toBeDefined();
+    expect(within(notices).getByText('Key saved')).toBeDefined();
+    await user.click(within(model).getByRole('button', { name: 'Replace key' }));
+    await user.type(within(model).getByLabelText(/^New key/), 'typed-model-key');
+    await user.type(endpoint, '/edited');
+    await user.type(within(notices).getByLabelText(/^Signing secret/), 'typed-notice-key');
+    await user.type(address, '/edited');
+    await user.type(
+      within(keys).getByRole('textbox', { name: /^Type forget to remove every saved key/ }),
+      'forget',
+    );
+    await user.click(within(keys).getByRole('button', { name: 'Forget saved keys' }));
+    const key = await within(model).findByLabelText(/^Key/);
+    expect((key as HTMLInputElement).value).toBe('typed-model-key');
+    expect((endpoint as HTMLInputElement).value).toBe('https://llm.example/v1/edited');
+    expect((address as HTMLInputElement).value).toBe('https://notices.example/hook/edited');
+    expect((within(notices).getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe(
+      'typed-notice-key',
+    );
+    expect(within(model).queryByText('Key saved')).toBeNull();
+    expect(within(notices).queryByText('Key saved')).toBeNull();
+    const statusGets = () =>
+      calls.filter((call) => call.method === 'GET' && call.path === '/secrets/status').length;
+    const before = statusGets();
+    await user.click(within(model).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(statusGets()).toBeGreaterThan(before));
+    const modelPut = calls.filter((call) => call.method === 'PUT' && call.path === '/model').at(-1);
+    expect(modelPut?.body).toMatchObject({
+      endpoint: 'https://llm.example/v1/edited',
+      api_key: 'typed-model-key',
+      key_action: 'replace',
+    });
+    expect(modelPut?.body).not.toHaveProperty('expected_secret_revision');
+    await user.click(within(notices).getByRole('button', { name: 'Save' }));
+    const noticePut = calls
+      .filter((call) => call.method === 'PUT' && call.path === '/notices')
+      .at(-1);
+    expect(noticePut?.body).toMatchObject({
+      target: 'https://notices.example/hook/edited',
+      api_key: 'typed-notice-key',
+      key_action: 'replace',
+    });
+    expect(noticePut?.body).not.toHaveProperty('expected_secret_revision');
   });
 });
 

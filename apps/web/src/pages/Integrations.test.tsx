@@ -1493,6 +1493,18 @@ describe('typing a source key', () => {
       },
     });
     expect(screen.queryByText(/Key saved/)).toBeNull();
+    cleanup();
+    const unusable = "This saved key can't be used. Type it again.";
+    await openIntegrations({
+      source: {
+        ...connection,
+        secret_ref: '',
+        credential: { ...typed.credential!, saved: false, problem: unusable },
+      },
+    });
+    expect(screen.getByText('Key not usable')).toBeDefined();
+    expect(screen.getByText(unusable)).toBeDefined();
+    expect(screen.queryByText(/Key saved/)).toBeNull();
   });
 
   it('never shows the id of whoever saved the key', async () => {

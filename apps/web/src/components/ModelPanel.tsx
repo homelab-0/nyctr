@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, api, post, put, useApi } from '../api';
+import { savedKeysChanged, watchForgottenKeys, whenForgottenSettled } from '../lib/key-cards';
 import { failureText } from '../lib/schedule';
-import type { ModelConnection, ModelKeyChoice, ModelTest, TraceStyle } from '../types';
+import type {
+  ModelConnection,
+  ModelCredential,
+  ModelKeyChoice,
+  ModelTest,
+  TraceStyle,
+} from '../types';
 import { ModelKeyFields } from './ModelKey';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
 
@@ -87,7 +94,28 @@ export function ModelPanel() {
   const [choice, setChoice] = useState<ModelKeyChoice>('none');
   const [replacing, setReplacing] = useState(false);
   const [keyDraft, setKeyDraft] = useState('');
+  // Forget reads the credential again without replacing `now`, which would wipe an unsaved
+  // endpoint, model, trace or a key that is still being typed.
+  const [credentialNow, setCredentialNow] = useState<ModelCredential | null>(null);
+  const credentialRef = useRef<ModelCredential | null>(null);
   const now = saved ?? read.data;
+  useEffect(() => {
+    let live = true;
+    const stop = watchForgottenKeys(async () => {
+      try {
+        const next = await api<ModelConnection>('/model');
+        if (!live) return;
+        credentialRef.current = next.credential;
+        setCredentialNow(next.credential);
+      } catch {
+        // The next save sends the revision still on screen. A failed read does not invent one.
+      }
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, []);
   useEffect(() => {
     if (!now) return;
     setDraft(draftOf(now));
@@ -105,7 +133,8 @@ export function ModelPanel() {
     ) : (
       <Loading text="Loading the model…" />
     );
-  const credential = now.credential;
+  const credential = credentialNow ?? now.credential;
+  credentialRef.current = credential;
   const typing = choice === 'stored' && (!credential.saved || replacing);
   const changed =
     JSON.stringify(draft) !== JSON.stringify(draftOf(now)) ||
@@ -129,9 +158,11 @@ export function ModelPanel() {
   };
   /** What the save sends. Replace and remove carry the revision just read; keep carries neither. */
   const saveBody = () => {
+    const live = credentialRef.current ?? credential;
+    const typingNow = choice === 'stored' && (!live.saved || replacing);
     const fields = { ...draft, secret_ref: choice === 'reference' ? draft.secret_ref : '' };
-    const revision = credential.revision ? { expected_secret_revision: credential.revision } : {};
-    if (choice === 'stored' && typing)
+    const revision = live.revision ? { expected_secret_revision: live.revision } : {};
+    if (choice === 'stored' && typingNow)
       return {
         ...fields,
         credential: choice,
@@ -139,7 +170,7 @@ export function ModelPanel() {
         api_key: keyDraft,
         ...revision,
       };
-    if (choice !== 'stored' && credential.saved)
+    if (choice !== 'stored' && live.saved)
       return { ...fields, credential: choice, key_action: 'remove', ...revision };
     return { ...fields, credential: choice, key_action: 'keep' };
   };
@@ -155,9 +186,15 @@ export function ModelPanel() {
     setNote(null);
     setResult(null);
     try {
+      // A save started while forget is still reading the credential waits, then uses that read.
+      await whenForgottenSettled();
       if (kind === 'test') setResult(await post<ModelTest>('/model/test'));
       else {
-        setSaved(await put<ModelConnection>('/model', saveBody()));
+        const next = await put<ModelConnection>('/model', saveBody());
+        credentialRef.current = next.credential;
+        setCredentialNow(null);
+        setSaved(next);
+        savedKeysChanged();
         setNote('Saved. Press Test to check that the model answers.');
       }
     } catch (e) {
@@ -165,7 +202,10 @@ export function ModelPanel() {
       // for the demo workspace; those say their own reason and keep what was typed.
       if (kind === 'save' && e instanceof ApiError && e.status === 409 && e.message === STALE) {
         try {
-          setSaved(await api<ModelConnection>('/model'));
+          const next = await api<ModelConnection>('/model');
+          credentialRef.current = next.credential;
+          setCredentialNow(null);
+          setSaved(next);
           setError(CHANGED);
         } catch {
           setError(

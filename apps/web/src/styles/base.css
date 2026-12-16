@@ -111,6 +111,9 @@ button:disabled {
   font-family: var(--mono);
   font-size: 0.92em;
 }
+.key-path {
+  overflow-wrap: anywhere;
+}
 .muted {
   color: var(--fg3);
 }

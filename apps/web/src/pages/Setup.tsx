@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, dateTime, put, useApi } from '../api';
 import { ModelPanel } from '../components/ModelPanel';
 import { NoticesPanel } from '../components/NoticesPanel';
+import { SavedKeys } from '../components/SavedKeys';
 import {
   ErrorState,
   InlineError,
@@ -892,6 +893,7 @@ export default function Setup({ params }: { params: URLSearchParams }) {
       {tab === 'system' && (
         <div className="stack">
           <SchedulePanel />
+          <SavedKeys />
           <ModelPanel />
           <NoticesPanel />
           <SystemPanel rules={rules.data} />
