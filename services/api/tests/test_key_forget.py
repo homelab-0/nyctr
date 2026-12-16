@@ -2,6 +2,7 @@
 
 import json
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -206,6 +207,36 @@ def test_forget_asks_for_every_typed_key_again_and_the_next_start_makes_one(tmp_
                 db, restarted.state.settings, owner_kind="integration", owner_id=saved.json()["id"],
                 field="api_key", binding=binding_for(saved.json()["provider"], saved.json()["config"]))
             assert opened == CANARY
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_a_newer_forgotten_row_is_not_marked_set_aside(tmp_path, request, engine_kind):
+    """The file note is written on the row this forget recorded, even when a newer forgotten row exists."""
+    app, _data = _app(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        with app.state.session_factory() as db:
+            decoy = Audit(actor_id="decoy", action="secrets.forgotten",
+                          details={"integration": 9, "model": 9, "notices": 9},
+                          created_at=datetime.now(UTC) + timedelta(days=1))
+            db.add(decoy)
+            db.commit()
+            decoy_id = decoy.id
+            newest = db.scalar(select(Audit.id).where(Audit.action == "secrets.forgotten")
+                               .order_by(Audit.created_at.desc()))
+            assert newest == decoy_id
+        forgotten = client.post(FORGET, headers=headers, json=WORD)
+        assert forgotten.status_code == 200, forgotten.text
+        assert CANARY not in forgotten.text
+        with app.state.session_factory() as db:
+            rows = list(db.scalars(select(Audit).where(Audit.action == "secrets.forgotten")))
+            by_id = {row.id: row.details for row in rows}
+            assert len(by_id) == 2 and decoy_id in by_id
+            real_id = next(row_id for row_id in by_id if row_id != decoy_id)
+            assert by_id[decoy_id] == {"integration": 9, "model": 9, "notices": 9}
+            assert by_id[real_id] == {"integration": 1, "model": 0, "notices": 0, "file": "set aside"}
+            assert CANARY not in json.dumps(by_id)
 
 
 def test_a_notice_signed_on_the_server_is_not_marked_for_typing_again(tmp_path):

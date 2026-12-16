@@ -1231,7 +1231,7 @@ def create_app(settings: Settings | None = None):
                 note = secret_store.ROTATE_NOTE if finish else secret_store.FORGET_NOTE
             else:
                 if set_aside:
-                    secret_store.note_key_set_aside(db)
+                    secret_store.note_key_set_aside(db, produced)
                     db.commit()
             report = secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
             if note:
@@ -1263,9 +1263,9 @@ def create_app(settings: Settings | None = None):
 
         def work():
             with request.app.state.session_factory() as db:
-                def action(who: str) -> None:
+                def action(who: str) -> str:
                     secret_store.read_forget(raw)
-                    secret_store.forget(db, settings, who)
+                    return secret_store.forget(db, settings, who)
 
                 return _change_secrets(request, db, actor, action, retire=True)
 

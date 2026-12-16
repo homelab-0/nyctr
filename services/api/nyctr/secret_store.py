@@ -15,7 +15,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from . import secret_key
 from .config import Settings
-from .models import Audit, Secret, Setting, utcnow
+from .models import Audit, Secret, Setting, uid, utcnow
 
 CHECK_KEY = "secret_key_check"
 CHECK_PLAIN = b"nyctr-key-check/1"
@@ -410,9 +410,14 @@ def _reencrypt(db: Session, path: str) -> None:
     secret_key._checkpoint("resealed")
 
 
-def _record(db: Session, actor: str, action: str, **details) -> None:
-    """Stage an audit row in this transaction. The details are counts and a source name, never a key."""
-    db.add(Audit(actor_id=actor, action=action, details=details))
+def _record(db: Session, actor: str, action: str, **details) -> str:
+    """Stage an audit row in this transaction. The details are counts and a source name, never a key.
+
+    The id is assigned here. A flush would take the row out of the pending set before the caller commits.
+    """
+    row = Audit(id=uid(), actor_id=actor, action=action, details=details)
+    db.add(row)
+    return row.id
 
 
 def make_new_key(db: Session, settings: Settings, actor: str) -> bytes:
@@ -522,11 +527,11 @@ def _notice_uses_server(db: Session) -> bool:
     return isinstance(name, str) and bool(name)
 
 
-def forget(db: Session, settings: Settings, actor: str) -> None:
+def forget(db: Session, settings: Settings, actor: str) -> str:
     """Delete every saved key and the check token. A damaged key file stops this before anything is deleted.
 
     The rotation hold stays until ``end_rotation``. The route calls that after the key file is retired,
-    so a save cannot commit ciphertext once this has started.
+    so a save cannot commit ciphertext once this has started. The returned id is this forget's audit row.
     """
     if settings.mode == "demo":
         raise Refused(secret_key.DEMO)
@@ -541,13 +546,13 @@ def forget(db: Session, settings: Settings, actor: str) -> None:
         # The hold is taken and nothing has been deleted yet. A test stops here, before the write.
         secret_key._checkpoint("forget-held")
     try:
-        _forget_rows(db, settings, actor)
+        return _forget_rows(db, settings, actor)
     except BaseException:
         secret_key.release_rotation()
         raise
 
 
-def _forget_rows(db: Session, settings: Settings, actor: str) -> None:
+def _forget_rows(db: Session, settings: Settings, actor: str) -> str:
     """Stage the deletion. The caller commits, then retires a generated key file."""
     counts = _owners(db)
     db.execute(delete(Secret))
@@ -562,7 +567,7 @@ def _forget_rows(db: Session, settings: Settings, actor: str) -> None:
             flag.value = {"notices": True}
             flag.updated_by = actor
             flag.updated_at = utcnow()
-    _record(db, actor, "secrets.forgotten", **counts)
+    return _record(db, actor, "secrets.forgotten", **counts)
 
 
 def retire_generated(settings: Settings) -> bool:
@@ -587,10 +592,10 @@ def retire_generated(settings: Settings) -> bool:
     return True
 
 
-def note_key_set_aside(db: Session) -> None:
-    """Record that the generated key file was set aside. The details stay counts plus that fact."""
-    row = db.scalar(select(Audit).where(Audit.action == "secrets.forgotten").order_by(Audit.created_at.desc()))
-    if row is None or not isinstance(row.details, dict):
+def note_key_set_aside(db: Session, audit_id: str) -> None:
+    """Record that this forget's audit row had its key file set aside. A newer row is left alone."""
+    row = db.get(Audit, audit_id)
+    if row is None or row.action != "secrets.forgotten" or not isinstance(row.details, dict):
         return
     row.details = {**row.details, "file": "set aside"}
     flag_modified(row, "details")
