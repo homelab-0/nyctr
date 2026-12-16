@@ -502,6 +502,12 @@ def reencrypt(db: Session, settings: Settings, actor: str) -> None:
         raise Refused(secret_key.SERVER_UNREADABLE) from error
     if len(lines) < 2:
         raise Refused(NEED_BOTH)
+    # Before the rows are read. A save that already sealed under the old key has to finish
+    # first, or its token is still the old one when that key is removed.
+    try:
+        _hold_save(db, path)
+    except (Locked, Unusable) as error:
+        raise Refused(str(error)) from None
     path = _open_key(db, settings)
     _reencrypt(db, path)
     _record(db, actor, "secrets.reencrypted", source="server")
