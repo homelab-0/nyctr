@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from .models import utc
+from .models import User, utc
 from .secret_store import CONFLICT, LOCKED, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put
 from .source_credential import (
     COPIED,
@@ -232,11 +232,41 @@ def metadata(db: Session, *, credential: str, secret_ref: str) -> dict:
             problem = LOCKED
         except Unusable:
             problem = UNUSABLE
-    return {"source": "stored", "saved": True, "saved_at": utc(row["updated_at"]), "saved_by": row["updated_by"],
-            "revision": row["revision"], "problem": problem}
+    return {"source": "stored", "saved": True, "saved_at": utc(row["updated_at"]),
+            "saved_by": _named(db, row["updated_by"]), "revision": row["revision"], "problem": problem}
 
 
 def saved_revision(db: Session) -> str | None:
     """The saved key's revision, or None when notices have no saved key."""
     row = _saved(db)
     return None if row is None else row["revision"]
+
+
+def _named(db: Session, actor: str | None) -> str | None:
+    """Who saved the key, in words. The account id stays out."""
+    if not actor:
+        return None
+    person = db.get(User, actor)
+    if person is None:
+        return "an administrator"
+    name = person.name.strip() if isinstance(person.name, str) else ""
+    if name:
+        return name
+    email = person.email.strip() if isinstance(person.email, str) else ""
+    return email or "an administrator"
+
+
+def refuse_kept_copy(db: Session, address: str) -> None:
+    """Refuse an address that already holds the saved key.
+
+    A keep does not type the key again, so this opens the saved one. A locked key is not
+    read here, and an empty value does not match every address.
+    """
+    if not address or not present(db):
+        return
+    try:
+        key = value(db)
+    except (Locked, Unusable):
+        return
+    if _appears(key, address):
+        raise HTTPException(422, COPIED)
