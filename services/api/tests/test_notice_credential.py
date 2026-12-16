@@ -442,6 +442,20 @@ def test_saved_by_names_the_person(tmp_path, request, kind):
 
 
 @BOTH
+def test_saved_by_an_unnamed_account_is_an_administrator(tmp_path, request, kind):
+    """An account whose name is blank is shown as an administrator, never by its email."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        with app.state.session_factory() as db:
+            admin = db.scalar(select(User))
+            admin.name = "   "
+            admin.email = "someone@example.test"
+            db.commit()
+        shown = client.get("/api/notices", headers=headers).json()["credential"]
+        assert shown["saved_by"] == "an administrator"
+
+
+@BOTH
 def test_a_keep_refuses_an_address_that_contains_the_saved_key(tmp_path, request, kind):
     """Keeping the address, or the old card saving it, does not store the key in the path."""
     with _desk(tmp_path, request, kind, []) as (_server, origin, _app_unused, client, headers):

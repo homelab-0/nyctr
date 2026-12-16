@@ -250,10 +250,7 @@ def _named(db: Session, actor: str | None) -> str | None:
     if person is None:
         return "an administrator"
     name = person.name.strip() if isinstance(person.name, str) else ""
-    if name:
-        return name
-    email = person.email.strip() if isinstance(person.email, str) else ""
-    return email or "an administrator"
+    return name or "an administrator"
 
 
 def refuse_kept_copy(db: Session, address: str) -> None:
