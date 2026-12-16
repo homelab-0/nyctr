@@ -254,7 +254,7 @@ def test_saved_key_status_is_for_administrators_and_the_demo_reads_nothing(clien
     assert client.get("/api/secrets/status", headers=member).status_code == 403
     body = client.get("/api/secrets/status", headers=signin(client)).json()
     assert body == {"state": "demo", "message": secret_key.DEMO, "source": "", "location": "", "count": 0,
-                    "attention": ""}
+                    "attention": "", "owners": {"integration": 0, "model": 0, "notices": 0}}
 
 
 def test_the_made_notice_belongs_to_the_process_that_wrote_the_key(tmp_path, monkeypatch):

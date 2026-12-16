@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from . import secret_key
 from .config import Settings
-from .models import Secret, Setting, utcnow
+from .models import Audit, Secret, Setting, utcnow
 
 CHECK_KEY = "secret_key_check"
 CHECK_PLAIN = b"nyctr-key-check/1"
@@ -22,6 +22,12 @@ PURPOSE = "nyctr-secret/1"
 CONFLICT = "Someone else saved this first. Reload and try again."
 LOCKED = "Saved keys are locked. Ask whoever runs Nyctr to restore the key file."
 UNUSABLE = "This saved key can't be used. Type it again."
+SERVER_ROTATE = ("This key comes from the server. Put the new key and the current one in the key file, "
+                 "then re-encrypt.")
+OWN_KEY = "Nyctr made this key. Make a new key here."
+NEED_BOTH = "Put the new key on the first line and the current key on the second, then re-encrypt."
+ROTATE_NOTE = "Saved keys use the new key. The old key is still in the file; try again to remove it."
+OWNERS = ("integration", "model", "notices")
 VISIBLE = re.compile(r"^[\x21-\x7e]{1,4096}$")
 BINDING = re.compile(r"^[0-9a-f]{64}$")
 ACTOR = re.compile(r"^[\x21-\x7e]{1,128}$")
@@ -170,20 +176,30 @@ def start(db: Session, settings: Settings) -> secret_key.Decision:
     return finished
 
 
-def report(db: Session, settings: Settings, attention: str = "") -> dict[str, str | int]:
+def _owners(db: Session) -> dict[str, int]:
+    """How many saved keys each owner has. The ciphertext is not loaded."""
+    counts = {kind: 0 for kind in OWNERS}
+    for kind in db.scalars(select(Secret.owner_kind)):
+        if kind in counts:
+            counts[kind] += 1
+    return counts
+
+
+def report(db: Session, settings: Settings, attention: str = "") -> dict[str, str | int | dict[str, int]]:
     if settings.mode == "demo":
         decision = secret_key.startup(demo=True, operator_file="", data_dir="", require_mount=False,
                                       secret_count=0, check="none", secrets_open=True)
-        count = 0
+        count, owners = 0, {kind: 0 for kind in OWNERS}
     else:
         path = key_path(settings)
         count, check, opened = _facts(db, path)
         # Reading the key takes no directory lock. Syncing the generated file does not need one either.
         decision = secret_key.confirm_published(
             _live(settings, count, check, opened, inspect=True), secret_count=count)
+        owners = _owners(db)
     shown = attention if decision.state == "ready" and attention == secret_key.MADE else ""
     return {"state": decision.state, "message": decision.message, "source": decision.source,
-            "location": decision.location, "count": count, "attention": shown}
+            "location": decision.location, "count": count, "attention": shown, "owners": owners}
 
 
 def _path_or_locked(db: Session, settings: Settings) -> str:
@@ -345,3 +361,137 @@ def drop(db: Session, settings: Settings, *, owner_kind: str, owner_id: str, fie
     row = _row(db, owner_kind, owner_id, field)
     if row is not None:
         db.delete(row)
+
+
+def _refused(error: Exception) -> Refused:
+    if isinstance(error, secret_key.KeyBusy):
+        return Refused(secret_key.BUSY)
+    if isinstance(error, secret_key.KeyRefused):
+        return Refused(secret_key.LOCK_REFUSED)
+    return Refused(LOCKED)
+
+
+def _open_key(db: Session, settings: Settings) -> str:
+    """The key file when a save would be allowed. Locked and demo become the same fixed refusal."""
+    try:
+        return _synced_or_locked(db, settings)
+    except (Locked, Unusable) as error:
+        raise Refused(str(error)) from None
+
+
+def _reencrypt(db: Session, path: str) -> None:
+    """Re-encrypt every saved key and the check token. The caller commits this, or rolls it back."""
+    rows = db.scalars(select(Secret).order_by(Secret.owner_kind, Secret.owner_id, Secret.field))
+    for row in rows:
+        if not isinstance(row.token, str):
+            raise Refused(LOCKED)
+        try:
+            row.token = secret_key.rotate_token(row.token.encode(), path).decode()
+        except secret_key.KeyUnavailable as error:
+            raise Refused(LOCKED) from error
+    secret_key._checkpoint("rows")
+    setting = db.get(Setting, CHECK_KEY)
+    if setting is not None:
+        token = setting.value.get("token") if isinstance(setting.value, dict) else None
+        if not isinstance(token, str):
+            raise Refused(LOCKED)
+        try:
+            sealed = secret_key.rotate_token(token.encode(), path).decode()
+        except secret_key.KeyUnavailable as error:
+            raise Refused(LOCKED) from error
+        setting.value = {"token": sealed}
+        setting.updated_by = "nyctr"
+        setting.updated_at = utcnow()
+    secret_key._checkpoint("resealed")
+
+
+def _record(db: Session, actor: str, action: str, **details) -> None:
+    """Stage an audit row in this transaction. The details are counts and a source name, never a key."""
+    db.add(Audit(actor_id=actor, action=action, details=details))
+
+
+def make_new_key(db: Session, settings: Settings, actor: str) -> bytes:
+    """Publish ``[new, old]`` for a generated key and re-encrypt. The caller commits, then finishes.
+
+    The returned key is the one the rows were re-encrypted under. Finishing publishes it only while
+    it is still the file's first key.
+    """
+    if settings.mode == "demo":
+        raise Refused(secret_key.DEMO)
+    if settings.secret_key_file:
+        raise Refused(SERVER_ROTATE)
+    path = key_path(settings)
+    if not path:
+        raise Refused(secret_key.NOWHERE)
+    state = secret_key.file_state(path)
+    if state == "damaged":
+        raise Refused(secret_key.DAMAGED)
+    if state != "ready":
+        raise Refused(secret_key.MISSING_KEY if state == "missing" else LOCKED)
+    path = _open_key(db, settings)
+    try:
+        secret_key.hold_for_rotation(path)
+        try:
+            secret_key.begin_rotation(path)
+            current = secret_key.key_lines(path)[0]
+        except secret_key.KeyUnavailable as error:
+            raise _refused(error) from None
+        _reencrypt(db, path)
+        _record(db, actor, "secrets.key_created", source="generated")
+        return current
+    except secret_key.KeyUnavailable as error:
+        secret_key.release_rotation()
+        raise _refused(error) from None
+    except BaseException:
+        secret_key.release_rotation()
+        raise
+
+
+def finish_new_key(settings: Settings, expected: bytes) -> None:
+    """Publish ``[new]`` after the re-encrypted rows have been committed. An operator file is not written.
+
+    ``expected`` is the first key this rotation committed under. A file whose first key is newer stays.
+    The hold taken by ``make_new_key`` ends here, including when this returns without shrinking.
+    """
+    try:
+        if settings.mode == "demo" or settings.secret_key_file or not settings.data_dir:
+            return
+        if not isinstance(expected, bytes):
+            return
+        path = key_path(settings)
+        if not path:
+            return
+        try:
+            secret_key.finish_rotation(path, expected)
+        except secret_key.KeyUnavailable as error:
+            raise _refused(error) from None
+    finally:
+        secret_key.release_rotation()
+
+
+def end_rotation() -> None:
+    """Drop a rotation hold on this thread when finish did not run. A thread without one returns."""
+    secret_key.release_rotation()
+
+
+def reencrypt(db: Session, settings: Settings, actor: str) -> None:
+    """Re-encrypt under an operator file that already holds ``[new, old]``. The file is not written."""
+    if settings.mode == "demo":
+        raise Refused(secret_key.DEMO)
+    if not settings.secret_key_file:
+        raise Refused(OWN_KEY)
+    path = settings.secret_key_file
+    state = secret_key.file_state(path)
+    if state == "damaged":
+        raise Refused(secret_key.DAMAGED)
+    if state not in {"ready", "link"}:
+        raise Refused(secret_key.SERVER_UNREADABLE)
+    try:
+        lines = secret_key.key_lines(path)
+    except secret_key.KeyUnavailable as error:
+        raise Refused(secret_key.SERVER_UNREADABLE) from error
+    if len(lines) < 2:
+        raise Refused(NEED_BOTH)
+    path = _open_key(db, settings)
+    _reencrypt(db, path)
+    _record(db, actor, "secrets.reencrypted", source="server")

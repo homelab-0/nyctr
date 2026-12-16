@@ -1207,6 +1207,43 @@ def create_app(settings: Settings | None = None):
     def secrets_status(request: Request, _user=Depends(admin), db: Session = Depends(get_db)):
         return secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
 
+    def _change_secrets(request: Request, db: Session, actor: str, action, *, finish=False):
+        """Run one saved-key change and commit it. Publishing ``[new]`` follows that commit.
+
+        Once the rows are committed, a file step that fails does not say nothing was saved.
+        The answer is the status, plus a note that the old key is still in the file.
+        """
+        try:
+            try:
+                produced = action(actor)
+                db.commit()
+            except secret_store.Refused as error:
+                db.rollback()
+                raise HTTPException(409, str(error)) from None
+            note = ""
+            try:
+                if finish:
+                    secret_store.finish_new_key(settings, produced)
+            except secret_store.Refused:
+                note = secret_store.ROTATE_NOTE
+            report = secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
+            if note:
+                report["note"] = note
+            return report
+        finally:
+            secret_store.end_rotation()
+
+    @app.post("/api/secrets/rotate")
+    def secrets_rotate(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
+        """Make a new generated key and re-encrypt every saved key. An operator file is refused."""
+        return _change_secrets(request, db, user.id,
+                               lambda actor: secret_store.make_new_key(db, settings, actor), finish=True)
+
+    @app.post("/api/secrets/reencrypt")
+    def secrets_reencrypt(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
+        """Re-encrypt under the operator file the operator has already set to the new key and the old one."""
+        return _change_secrets(request, db, user.id, lambda actor: secret_store.reencrypt(db, settings, actor))
+
     @app.get("/api/users")
     def users(_user=Depends(admin), db: Session = Depends(get_db)):
         """List people for administrator views. Never includes credentials or identity-provider subjects."""
