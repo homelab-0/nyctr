@@ -353,6 +353,14 @@ kbd {
   color: var(--fg);
   background: var(--raise);
 }
+/* One sentence under the label, so a narrow card does not split the date and the name into columns. */
+.chip.notice-key {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
 .rows.boxed {
   border: 1px solid var(--line);
   border-radius: 10px;

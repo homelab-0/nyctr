@@ -20,6 +20,9 @@ function kindWords(kind: string): string {
 
 type Choice = 'stored' | 'server' | 'none';
 
+const CONFLICT = 'Someone else saved this first. Reload and try again.';
+const TRIED = 'Someone else saved this first. Try again.';
+
 interface Credential {
   source: Choice;
   saved: boolean;
@@ -139,7 +142,8 @@ export function NoticesPanel() {
         setNote('Saved.');
       }
     } catch (caught) {
-      setError(failureText(caught));
+      const message = failureText(caught);
+      setError(message === CONFLICT ? TRIED : message);
       if (caught instanceof ApiError && caught.status === 409) {
         setSaved(null);
         void read.reload();
@@ -230,17 +234,16 @@ export function NoticesPanel() {
         )}
         {credential?.saved && (
           <p className="chips">
-            <span className="chip">
-              Key saved
-              {credential.saved_at ? (
-                <>
-                  {' '}
+            <span className="chip notice-key">
+              <span>Key saved</span>
+              <span>
+                {credential.saved_at ? (
                   <time dateTime={credential.saved_at}>
                     {new Date(credential.saved_at).toLocaleString()}
                   </time>
-                </>
-              ) : null}
-              {savedByWords(credential.saved_by)}
+                ) : null}
+                {savedByWords(credential.saved_by)}
+              </span>
             </span>
           </p>
         )}

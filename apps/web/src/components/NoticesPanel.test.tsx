@@ -9,7 +9,8 @@ const empty = {
   target: '',
   secret_ref: '',
   unsigned: true,
-  signing: 'Notices are sent without a signature. Name a secret to sign them.',
+  signing:
+    'Notices are sent without a signature. Paste a signing secret, or name one on the server.',
   problem: null,
   editable: true,
   hosts: [],
@@ -96,7 +97,10 @@ describe('the Notices card in Setup', () => {
     });
     const user = userEvent.setup();
     render(<NoticesPanel />);
-    expect(await screen.findByText(/Notices are sent without a signature/)).toBeDefined();
+    expect(
+      await screen.findByText(/Paste a signing secret, or name one on the server/),
+    ).toBeDefined();
+    expect(screen.queryByText(/Name a secret to sign them/)).toBeNull();
     expect(screen.getByText(/Only a public HTTPS address/)).toBeDefined();
     expect((screen.getByRole('button', { name: 'Test' }) as HTMLButtonElement).disabled).toBe(true);
     await user.type(await screen.findByLabelText(/^Address/), 'https://hooks.example/nyctr');
@@ -261,6 +265,7 @@ describe('the Notices card in Setup', () => {
     expect(screen.getByText(/by Sam/)).toBeDefined();
     const field = screen.getByLabelText(/^Signing secret/) as HTMLInputElement;
     expect(field.value).toBe('');
+    expect(field.type).toBe('password');
     expect(field.autocomplete).toBe('new-password');
     await user.type(field, 'fabricated-notice-key-typed');
     await user.click(screen.getByRole('button', { name: 'Save' }));
@@ -318,7 +323,8 @@ describe('the Notices card in Setup', () => {
     const field = await screen.findByLabelText(/^Signing secret/);
     await user.type(field, 'fabricated-notice-key-typed');
     await user.click(screen.getByRole('button', { name: 'Save' }));
-    expect(await screen.findByText(/Reload and try again/)).toBeDefined();
+    expect(await screen.findByText('Someone else saved this first. Try again.')).toBeDefined();
+    expect(screen.queryByText(/Reload and try again/)).toBeNull();
     await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
     expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(1);
     expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
@@ -364,7 +370,8 @@ describe('the Notices card in Setup', () => {
     await screen.findByText('Saved.');
     await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-one');
     await user.click(screen.getByRole('button', { name: 'Save' }));
-    await screen.findByText(/Reload and try again/);
+    await screen.findByText('Someone else saved this first. Try again.');
+    expect(screen.queryByText(/Reload and try again/)).toBeNull();
     await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
     await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-two');
     await user.click(screen.getByRole('button', { name: 'Save' }));
@@ -382,6 +389,17 @@ describe('the Notices card in Setup', () => {
       selector: 'select',
     })) as HTMLSelectElement;
     expect(select.value).toBe('stored');
+  });
+
+  it('stacks the saved key chip so the date and the name stay together', async () => {
+    mockApi({ 'GET /notices': () => savedKey });
+    render(<NoticesPanel />);
+    const label = await screen.findByText('Key saved');
+    const chip = label.closest('.notice-key');
+    expect(chip).not.toBeNull();
+    expect(chip!.children).toHaveLength(2);
+    expect(chip!.children[1].querySelector('time')).not.toBeNull();
+    expect(chip!.children[1].textContent).toMatch(/by Sam/);
   });
 
   it('names a person on the chip and hides an account id', async () => {
