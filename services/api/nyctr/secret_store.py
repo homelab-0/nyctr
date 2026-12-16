@@ -545,7 +545,7 @@ def forget(db: Session, settings: Settings, actor: str) -> str:
     if path and secret_key.file_state(path) == "damaged":
         raise Refused(secret_key.DAMAGED)
     # Only the generated file's folder is made again. An operator-named file keeps its refusal.
-    absent = bool(path) and not settings.secret_key_file and secret_key.file_state(path) == "missing"
+    absent = False
     if path:
         try:
             secret_key.hold_for_rotation(path, create=not settings.secret_key_file)
@@ -553,6 +553,8 @@ def forget(db: Session, settings: Settings, actor: str) -> str:
             raise _refused(error) from None
         # The hold is taken and nothing has been deleted yet. A test stops here, before the write.
         secret_key._checkpoint("forget-held")
+        # Looked at under the hold, so a key file published a moment earlier is not recorded as absent.
+        absent = not settings.secret_key_file and secret_key.file_state(path) == "missing"
     try:
         return _forget_rows(db, settings, actor, absent)
     except BaseException:
