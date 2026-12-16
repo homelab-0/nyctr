@@ -35,7 +35,8 @@ describe('saved keys card', () => {
     expect(await screen.findByRole('heading', { name: 'Saved keys' })).toBeDefined();
     expect(screen.getByText('Unlocked')).toBeDefined();
     expect(screen.getByText(/Nyctr made this key/)).toBeDefined();
-    expect(screen.getByText(generated.location)).toBeDefined();
+    const path = screen.getByText(generated.location);
+    expect(path.classList.contains('key-path')).toBe(true);
     expect(
       screen.getByText('2 saved keys: 1 for sources, 1 for the model and none for notices.'),
     ).toBeDefined();
@@ -114,6 +115,7 @@ describe('saved keys card', () => {
       ),
     ).toBeDefined();
     expect(screen.getByText('No saved keys yet.')).toBeDefined();
+    expect(screen.queryByText(generated.location)).toBeNull();
     expect(calls.filter((call) => call.method === 'POST')).toEqual([
       { method: 'POST', path: '/secrets/forget', body: { confirm: 'forget' } },
     ]);
@@ -144,5 +146,43 @@ describe('saved keys card', () => {
     expect(screen.getByText(/Move it away/)).toBeDefined();
     expect(screen.queryByRole('button', { name: 'Make a new key' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Forget saved keys' })).toBeDefined();
+  });
+
+  it('shows the server note when the file step is the part that failed', async () => {
+    const note =
+      'Saved keys use the new key. The old key is still in the file; try again to remove it.';
+    renderCard(generated, { 'POST /secrets/rotate': { ...generated, note } });
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Make a new key' }));
+    expect(await screen.findByText(note)).toBeDefined();
+    expect(screen.queryByText(/Nyctr is using a new key/)).toBeNull();
+  });
+
+  it('clears the forget word when forget is refused, and reads the status again', async () => {
+    let reads = 0;
+    mockApi({
+      'GET /secrets/status': () => {
+        reads += 1;
+        return reads === 1 ? generated : { ...generated, attention: 'Read again.' };
+      },
+      'POST /secrets/forget': {
+        __status: 409,
+        detail:
+          'Nyctr is still writing its key. Wait a moment and start again. Nothing new was saved.',
+      },
+    });
+    render(<SavedKeys />);
+    const user = userEvent.setup();
+    const field = await screen.findByRole('textbox', {
+      name: /^Type forget to remove every saved key/,
+    });
+    await user.type(field, 'forget');
+    await user.click(screen.getByRole('button', { name: 'Forget saved keys' }));
+    expect(await screen.findByText(/Nothing new was saved/)).toBeDefined();
+    expect((field as HTMLInputElement).value).toBe('');
+    expect(
+      (screen.getByRole('button', { name: 'Forget saved keys' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(await screen.findByText('Read again.')).toBeDefined();
+    expect(reads).toBeGreaterThan(1);
   });
 });

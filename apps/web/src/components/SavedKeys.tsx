@@ -12,6 +12,8 @@ export interface KeyStatus {
   count: number;
   attention: string;
   owners: { integration: number; model: number; notices: number };
+  /** Set when the rows were saved and the last file step was not. */
+  note?: string;
 }
 
 const BACKUP =
@@ -34,6 +36,12 @@ function named(count: number, label: string): string {
   if (count === 0) return `none for ${label}`;
   return `${count} for ${label}`;
 }
+
+const DONE: Record<'rotate' | 'reencrypt' | 'forget', string> = {
+  rotate: 'Nyctr is using a new key. Back it up with the database.',
+  reencrypt: 'Saved keys were re-encrypted. You can take the old key out of the file.',
+  forget: 'Every saved key has been removed. Type each one again where it is used.',
+};
 
 function tally(status: KeyStatus): string {
   if (!status.count) return 'No saved keys yet.';
@@ -77,15 +85,12 @@ export function SavedKeys() {
       const next = await post<KeyStatus>(path, kind === 'forget' ? { confirm: 'forget' } : {});
       setHeld(next);
       if (kind === 'forget') setWord('');
-      setNote(
-        kind === 'forget'
-          ? 'Every saved key has been removed. Type each one again where it is used.'
-          : kind === 'rotate'
-            ? 'Nyctr is using a new key. Back it up with the database.'
-            : 'Saved keys were re-encrypted. You can take the old key out of the file.',
-      );
+      setNote(next.note || DONE[kind]);
     } catch (caught) {
+      setHeld(null);
+      if (kind === 'forget') setWord('');
       setError(failureText(caught));
+      void read.reload();
     }
     setBusy(null);
   };
@@ -96,7 +101,9 @@ export function SavedKeys() {
           <strong>{standing(status.state)}</strong>
           {origin(status.source) ? `. ${origin(status.source)}` : ''}
         </p>
-        {status.location && <p className="mono">{status.location}</p>}
+        {status.location && !(status.state === 'unavailable' && status.count === 0) && (
+          <p className="mono key-path">{status.location}</p>
+        )}
         <p>{tally(status)}</p>
         {status.attention && <Notice>{status.attention}</Notice>}
         {status.state !== 'ready' && <p>{status.message}</p>}
