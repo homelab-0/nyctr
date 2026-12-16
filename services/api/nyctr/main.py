@@ -163,11 +163,11 @@ def _checked_config(provider: str, config: dict) -> dict:
 
 def _apply_secret(db: Session, call):
     """Run a secret-store step. A refusal rolls the source change back with it."""
-    from .secret_store import Locked, Unusable
+    from .secret_store import Locked, Refused, Unusable
 
     try:
         return call()
-    except (Locked, Unusable) as error:
+    except (Locked, Unusable, Refused) as error:
         db.rollback()
         raise HTTPException(409, str(error)) from None
     except HTTPException:
@@ -188,6 +188,10 @@ def _save_new_integration(factory, settings: Settings, actor: str, body: dict) -
     with factory() as db:
         row = Integration(provider=prepared.provider, name=prepared.name, config=config,
                           secret_ref=prepared.plan.secret_ref, capabilities=capabilities_for(prepared.provider))
+        # Before the first write. A typed key and a rotation share one hold, and this row must not
+        # take the database lock while that hold is still someone else's.
+        if prepared.plan.action == "replaced":
+            _apply_secret(db, lambda: secret_store.hold_save(db, settings))
         db.add(row)
         db.flush()
         _apply_secret(db, lambda: source_credential.accept_revision(db, row.id, prepared.plan))
@@ -213,6 +217,8 @@ def _save_edited_integration(factory, settings: Settings, actor: str, integratio
             raise HTTPException(422, "This release has no integration for this source, so it cannot be changed")
         config = _checked_config(row.provider, prepared.config)
         source_credential.refuse_copied(prepared.plan, prepared.name, config, prepared.config)
+        if prepared.plan.action == "replaced":
+            _apply_secret(db, lambda: secret_store.hold_save(db, settings))
         # Take the row's write lock first, with the collection lease's guard, then read it again:
         # nothing can change it until this request commits, and no running read is changed under.
         locked = db.execute(update(Integration).where(
@@ -544,31 +550,40 @@ def create_app(settings: Settings | None = None):
         return model.describe(db, settings)
 
     @app.put("/api/model")
-    async def connect_model(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
+    async def connect_model(request: Request, user=Depends(admin)):
         """Save where the model is, inside the servers and the secret names the operator allows.
 
         Refused in plain words, with nothing stored, when a rule fails. The body is
         read here and not by the framework, so that no refusal repeats what was
         sent: a key typed into the wrong place comes back in no answer. The audit
         record names the credential, the action and the field, never a key.
+        The save runs off this loop, on a session that thread opens, so a wait for the key
+        file does not stall other requests.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "The model cannot be connected in the demo workspace")
-        try:
-            body = model.read_body(await request.body())
-            old, new, record = model.save(db, settings, body, user.id)
-        except model.Refused as refusal:
-            db.rollback()
-            raise HTTPException(422, f"Not saved. {refusal}") from None
-        except (ValueError, TypeError):  # not an object, a field too many or too few, or a value of another type
-            db.rollback()
-            raise HTTPException(422, f"Not saved. {model.SHAPE}") from None
-        except HTTPException:
-            db.rollback()
-            raise
-        audit(db, user.id, "model.changed", model.KEY, old=old, new=new, **record)
-        db.commit()
-        return model.describe(db, settings)
+        raw = await request.body()
+        actor = user.id
+
+        def work():
+            with request.app.state.session_factory() as db:
+                try:
+                    body = model.read_body(raw)
+                    old, new, record = model.save(db, settings, body, actor)
+                except model.Refused as refusal:
+                    db.rollback()
+                    raise HTTPException(422, f"Not saved. {refusal}") from None
+                except (ValueError, TypeError):  # not an object, a field too many or too few, or another type
+                    db.rollback()
+                    raise HTTPException(422, f"Not saved. {model.SHAPE}") from None
+                except HTTPException:
+                    db.rollback()
+                    raise
+                audit(db, actor, "model.changed", model.KEY, old=old, new=new, **record)
+                db.commit()
+                return model.describe(db, settings)
+
+        return await off_loop(work)
 
     @app.post("/api/model/test")
     async def test_model(user=Depends(admin), db: Session = Depends(get_db)):

@@ -8,7 +8,7 @@ import secrets
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -42,6 +42,10 @@ class Locked(Exception):
 class Unusable(Exception):
     def __init__(self):
         super().__init__(UNUSABLE)
+
+
+class Refused(Exception):
+    """A fixed refusal for a change an administrator asked for. It carries no key material."""
 
 
 def key_path(settings: Settings) -> str:
@@ -194,8 +198,40 @@ def _path_or_locked(db: Session, settings: Settings) -> str:
     return path
 
 
+def _release_save(session: Session, transaction) -> None:
+    """Release a save's hold when its transaction ends. A savepoint is not that transaction."""
+    # A nested transaction still has a parent. Leave the flag set so the hold lasts until the commit.
+    if getattr(transaction, "parent", None) is not None or not session.info.pop("save_held", False):
+        return
+    secret_key.release_rotation()
+
+
+def _hold_save(db: Session, path: str) -> None:
+    """Hold the rotation lock until this session commits or rolls back."""
+    if db.info.get("save_held"):
+        return
+    try:
+        secret_key.hold_for_rotation(path)
+    except secret_key.KeyBusy:
+        raise Refused(secret_key.BUSY) from None
+    except secret_key.KeyRefused:
+        raise Refused(secret_key.LOCK_REFUSED) from None
+    except secret_key.KeyUnavailable:
+        raise Locked() from None
+    db.info["save_held"] = True
+    if db.info.get("save_hook"):
+        return
+    db.info["save_hook"] = True
+    event.listen(db, "after_transaction_end", _release_save)
+
+
+def hold_save(db: Session, settings: Settings) -> None:
+    """Take the rotation hold before this transaction writes. ``put`` does this itself when the caller has not."""
+    _hold_save(db, _synced_or_locked(db, settings))
+
+
 def _synced_or_locked(db: Session, settings: Settings) -> str:
-    """A save under a generated key waits for the file to sync, and does not take the directory lock."""
+    """A save under a generated key waits for the file to sync. ``put`` then holds the rotation lock."""
     path = _path_or_locked(db, settings)
     if settings.secret_key_file:
         return path
@@ -255,12 +291,19 @@ def put(db: Session, settings: Settings, *, owner_kind: str, owner_id: str, fiel
     _check(value, VISIBLE)
     _check(actor, ACTOR)
     path = _synced_or_locked(db, settings)
+    # Seen before the hold. A row that appears while this save waits belongs to the other save.
+    existed = _row(db, owner_kind, owner_id, field) is not None
+    _hold_save(db, path)
     try:
         token = secret_key.seal(_body(owner_kind, owner_id, field, binding, value), path).decode()
     except secret_key.KeyUnavailable:
         raise Locked() from None
+    # The hold is already taken. A test stops here, before the row is written and before the caller commits.
+    secret_key._checkpoint("sealed")
     revision = secrets.token_hex(16)
     current = _row(db, owner_kind, owner_id, field)
+    if (current is not None) != existed:
+        raise HTTPException(409, CONFLICT)
     if current is not None:
         current.token = token
         current.binding = binding

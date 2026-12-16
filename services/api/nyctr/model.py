@@ -65,7 +65,8 @@ from sqlalchemy.orm import Session
 from . import __version__, model_credential
 from .config import Settings
 from .models import Setting, utcnow
-from .secret_store import LOCKED, UNUSABLE, Locked, Unusable
+from .secret_store import LOCKED, UNUSABLE, Locked, Unusable, hold_save
+from .secret_store import Refused as StoreRefused
 
 KEY = "model_connection"
 SECRET_REF = re.compile(r"NYCTR_MODEL_SECRET_[A-Z0-9_]{1,100}")
@@ -337,6 +338,13 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
         if own is None or origin != own or not settings.ai_api_key:
             raise Refused("The server's own key is sent only to the address set beside it, "
                           "and only when that key is set.")
+    # The rotation hold comes before the row lock. Taking the row lock first, then waiting, can stall
+    # the other writer on SQLite while this request waits for the key file.
+    if plan.action == "replaced":
+        try:
+            hold_save(db, settings)
+        except (Locked, StoreRefused) as error:
+            raise HTTPException(409, str(error)) from None
     # Written here, and not by the rule writer, so this module does not import it. A model's
     # answer must have no path to the code that stores a rule.
     _hold(db)
@@ -348,8 +356,8 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
     model_credential.accept(db, plan, current=current, address=connection.endpoint)
     try:
         model_credential.write(db, settings, plan, connection.endpoint, actor)
-    except Locked:
-        raise HTTPException(409, LOCKED) from None
+    except (Locked, StoreRefused) as error:
+        raise HTTPException(409, str(error)) from None
     stored = connection.model_dump()
     if plan.explicit:
         stored = {**stored, "credential": plan.credential}
