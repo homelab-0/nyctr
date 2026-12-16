@@ -1,5 +1,6 @@
 """Rotation of the key file itself: publish, finish, and set a generated file aside."""
 
+import errno
 import os
 import threading
 
@@ -190,6 +191,43 @@ def test_a_second_thread_waits_until_this_thread_releases_the_hold(tmp_path):
         secret_key._checkpoint = original
         secret_key.release_rotation()
         secret_key.release_rotation()
+
+
+def test_a_failed_second_copy_closes_the_first(tmp_path, monkeypatch):
+    """A copy the caller never receives is closed, and the next hold can take the directory."""
+    path = _plant(tmp_path, Fernet.generate_key() + b"\n")
+    size = path.stat().st_size
+    secret_key.hold_for_rotation(path)
+    real = os.dup
+    copied = []
+
+    def second_copy_fails(descriptor):
+        if copied:
+            raise OSError(errno.EMFILE, "Too many open files")
+        made = real(descriptor)
+        copied.append(made)
+        return made
+
+    monkeypatch.setattr(os, "dup", second_copy_fails)
+    try:
+        try:
+            secret_key.begin_rotation(path)
+        except secret_key.KeyUnavailable:
+            pass
+        else:
+            raise AssertionError("the second copy was made")
+        assert copied
+        try:
+            os.fstat(copied[0])
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            raise AssertionError("the first copy stayed open")
+        assert path.stat().st_size == size
+    finally:
+        secret_key.release_rotation()
+    secret_key.hold_for_rotation(path)
+    secret_key.release_rotation()
 
 
 def test_the_hold_docstring_says_threads_conflict_on_the_directory_lock():

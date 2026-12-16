@@ -575,11 +575,16 @@ def _held(path: Path) -> tuple[int, int]:
     """Lock the data directory and open ``keys``. Both descriptors belong to the caller.
 
     A rotation that already holds the directory reuses that hold. Closing the returned copies
-    does not release it.
+    does not release it. A copy that is not returned is closed.
     """
     if getattr(_rotation, "held", False):
         data_fd, keys_fd = _rotation.fds
-        return os.dup(data_fd), os.dup(keys_fd)
+        first = os.dup(data_fd)
+        try:
+            return first, os.dup(keys_fd)
+        except BaseException:
+            _close(first)
+            raise
     data_fd = os.open(path.parent.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         if not _lock(data_fd, fcntl.LOCK_EX):
