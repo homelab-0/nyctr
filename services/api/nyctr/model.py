@@ -8,11 +8,13 @@ installation sends what it always sent.
 
 Two limits keep a signed-in administrator from sending a key somewhere else:
 
-- The key is named, never typed. The console takes the name of a server
-  environment variable, which must match `NYCTR_MODEL_SECRET_*`. A source's
-  secret has its own pattern, so neither can be pointed at the other. The key
-  the server was given directly (`NYCTR_AI_API_KEY`) is sent only to the
-  address it was given beside (`NYCTR_AI_BASE_URL`).
+- The key is a server secret named `NYCTR_MODEL_SECRET_*`, the key set on the
+  server, or a key typed in the console. A typed key is stored encrypted, bound
+  to the endpoint, and never returned. It is not sent, and no other key is sent
+  in its place. A source's secret name is a different pattern, so neither can
+  be pointed at the other. `NYCTR_AI_API_KEY` is sent only to
+  `NYCTR_AI_BASE_URL`, and only when the connection says to use that key. A
+  locked store turns a typed key off and does not use another key.
 - The endpoint must be on a server the operator named, by scheme, host and
   port: an entry of `NYCTR_MODEL_HOSTS`, or the server's own
   `NYCTR_AI_BASE_URL`. A bare name in the list means HTTPS on port 443 only;
@@ -33,8 +35,8 @@ The key is this installation's own, made at start-up and kept in the settings
 table. A call only reads it. Without a key a digest could be matched against
 guessed ids, so a call that cannot read one sends no session at all: a
 database error, an empty key or a key that is not 32 bytes never fails the
-call and never sends an unkeyed digest. It is not the model's key, which every
-endpoint receives, and it is never sent or shown. It is read in a database
+call and never sends an unkeyed digest. It is not the model's key, and it is
+never sent or shown. It is read in a database
 session of its own, so asking the model never saves or discards work the
 caller has not saved.
 """
@@ -55,13 +57,16 @@ from hashlib import sha256
 from urllib.parse import urlsplit
 
 import httpx
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, StrictInt
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from . import __version__
+from . import __version__, model_credential
 from .config import Settings
 from .models import Setting, utcnow
+from .secret_store import LOCKED, UNUSABLE, Locked
 
 KEY = "model_connection"
 SECRET_REF = re.compile(r"NYCTR_MODEL_SECRET_[A-Z0-9_]{1,100}")
@@ -82,6 +87,7 @@ UNREADABLE = ("The saved model setting cannot be read by this version of Nyctr, 
               "Save it again under Setup, This installation.")
 SHAPE = ("Send only the endpoint, the model, the name of the secret, the trace style and the time limit, "
          "each in the form the Model card sends.")
+NOT_SENT = "A key saved here is not sent."
 # Tests put a stand-in endpoint here. None is the network.
 transport: httpx.AsyncBaseTransport | None = None
 # The trace id of the call just made, for the caller to store. None when tracing is off or the call
@@ -144,6 +150,19 @@ class InForce:
         return UNREADABLE if self.source == "console" else SERVER_SETTING
 
 
+def _saved_connection(value) -> Connection:
+    """Read a console connection. The credential choice is stored beside it and is not one of its fields."""
+    if not isinstance(value, dict):
+        raise ValueError("shape")
+    named = value.get("credential")
+    if "credential" in value and (not isinstance(named, str) or named not in model_credential.KINDS):
+        raise ValueError("shape")
+    saved = Connection(**{key: item for key, item in value.items() if key != "credential"})
+    if not (saved.endpoint and saved.model):  # no save stores this, so it is not a value this version wrote
+        raise ValueError("shape")
+    return saved
+
+
 def in_force(db: Session, settings: Settings) -> InForce:
     """Return the connection that applies now: the console's if one was saved, else the server's own.
 
@@ -154,10 +173,8 @@ def in_force(db: Session, settings: Settings) -> InForce:
     row = db.get(Setting, KEY)
     if row is not None and settings.mode != "demo":
         try:
-            saved = Connection(**row.value)
+            saved = _saved_connection(row.value)
         except (ValueError, TypeError):
-            return InForce(source="console")
-        if not (saved.endpoint and saved.model):  # no save stores this, so it is not a value this version wrote
             return InForce(source="console")
         return InForce(saved.endpoint, saved.model, saved.secret_ref, saved.trace, saved.timeout_seconds, "console")
     if settings.ai_enabled:
@@ -252,43 +269,127 @@ def _key(connection: InForce, settings: Settings) -> str | None:
     return settings.ai_api_key or None if same else None
 
 
-def save(db: Session, settings: Settings, body: Connection, actor: str) -> tuple[dict, dict]:
-    """Store a checked connection and return the old and new record for the audit. The caller commits."""
-    body.endpoint = body.endpoint.rstrip("/")
-    check(body, settings)
-    old = asdict(in_force(db, settings))
+def read_body(raw: bytes) -> dict:
+    """Read the save body. Unreadable text uses the same fixed sentence as a body of the wrong shape."""
+    try:
+        return model_credential.read_object(raw)
+    except model_credential.Unreadable:
+        raise ValueError("shape") from None
+
+
+def _hold(db: Session) -> None:
+    """Lock the saved connection, when there is one, until this transaction ends."""
+    db.execute(update(Setting).where(Setting.key == KEY).values(updated_at=Setting.updated_at)
+               .execution_options(synchronize_session="fetch"))
+
+
+def _choice(db: Session, settings: Settings, now: InForce) -> str:
+    """The credential this connection uses. The server's own key counts only when one would be sent."""
+    if now.source != "console":
+        return "server" if now.connected and _key(now, settings) else "none"
+    if model_credential._saved(db) is not None:
+        return "stored"
+    row = db.get(Setting, KEY)
+    value = row.value if row is not None else None
+    if not isinstance(value, dict):
+        return "none"
+    named = value.get("credential")
+    if now.unusable:
+        return "stored" if named == "stored" else "none"
+    if isinstance(named, str) and named in model_credential.KINDS:
+        return named
+    if "credential" in value:
+        return "none"
+    reference = value.get("secret_ref")
+    return "reference" if isinstance(reference, str) and reference else "server"
+
+
+def _label(now: InForce, settings: Settings, kind: str) -> str:
+    """What the card calls the key. A typed key stays typed even when it cannot be opened."""
+    if not now.connected or now.unusable:
+        return "none"
+    if kind in {"stored", "reference", "none"}:
+        return kind
+    return "server" if _key(now, settings) else "none"
+
+
+def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict, dict, dict]:
+    """Store a checked connection and return the old record, the new record and the audit fields.
+
+    The caller commits. A typed key is written in the same transaction, bound to the endpoint.
+    Keeping a saved key does not open it and does not change its revision.
+    """
+    try:
+        plan = model_credential.prepare(body)
+        connection = Connection(**plan.fields)
+    except model_credential.Shape:
+        raise ValueError("shape") from None
+    except (ValueError, TypeError):
+        raise ValueError("shape") from None
+    connection.endpoint = connection.endpoint.rstrip("/")
+    check(connection, settings)
+    model_credential.refuse_copied(plan, connection.endpoint, connection.model, connection.secret_ref,
+                                   plan.fields.get("endpoint"))
+    if plan.explicit and plan.credential == "server":
+        own = _own(settings)
+        try:
+            origin = _origin(connection.endpoint)
+        except ValueError:
+            origin = None
+        if own is None or origin != own or not settings.ai_api_key:
+            raise Refused("The server's own key is sent only to the address set beside it, "
+                          "and only when that key is set.")
     # Written here, and not by the rule writer, so this module does not import it. A model's
     # answer must have no path to the code that stores a rule.
+    _hold(db)
     row = db.get(Setting, KEY)
+    if row is not None:
+        db.refresh(row)
+    current = row.value if row is not None else None
+    old = asdict(in_force(db, settings))
+    model_credential.accept(db, plan, current=current, address=connection.endpoint)
+    try:
+        model_credential.write(db, settings, plan, connection.endpoint, actor)
+    except Locked:
+        raise HTTPException(409, LOCKED) from None
+    stored = connection.model_dump()
+    if plan.explicit:
+        stored = {**stored, "credential": plan.credential}
     if row is None:
         row = Setting(key=KEY)
         db.add(row)
-    row.value = body.model_dump()
+    row.value = stored
     row.updated_at = utcnow()
     row.updated_by = actor
-    return old, body.model_dump()
+    return old, connection.model_dump(), model_credential.recorded(plan.credential, plan.action)
 
 
-def problem(connection: InForce, settings: Settings) -> str | None:
+def problem(connection: InForce, settings: Settings, db: Session | None = None) -> str | None:
     """Say in plain words why the model that was set cannot be used now, or None when it can."""
     if connection.unusable:
         return connection.unusable
-    if connection.source == "console":
-        try:
-            check(connection, settings)
-        except Refused as refusal:
-            return str(refusal)
-    return None
+    if connection.source != "console":
+        return None
+    try:
+        check(connection, settings)
+    except Refused as refusal:
+        return str(refusal)
+    if db is None or _choice(db, settings, connection) != "stored":
+        return None
+    return model_credential.key_status(db, settings, connection.endpoint) or NOT_SENT
 
 
 def describe(db: Session, settings: Settings) -> dict:
     """Describe the connection in force for an administrator: where it came from, and never the key."""
     now = in_force(db, settings)
-    key = "reference" if now.secret_ref else "server" if now.connected and _key(now, settings) else "none"
-    return {**asdict(now), "connected": now.connected, "key": key, "problem": problem(now, settings),
+    kind = _choice(db, settings, now)
+    shown = problem(now, settings, db)
+    fault = shown if shown in {LOCKED, UNUSABLE} else None
+    return {**asdict(now), "connected": now.connected, "key": _label(now, settings, kind), "problem": shown,
             "editable": settings.mode != "demo", "hosts": sorted(_written(origin) for origin in
                                                                  allowed_origins(settings)),
-            "styles": list(STYLES), "seconds": list(SECONDS[:2])}
+            "styles": list(STYLES), "seconds": list(SECONDS[:2]),
+            "credential": model_credential.metadata(db, kind, fault)}
 
 
 def _stored_key(row: Setting | None) -> bytes:
@@ -412,7 +513,18 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
         raise Refused(connection.unusable or "No model is connected.")
     if connection.source == "console":
         check(connection, settings)
-    key = _key(connection, settings)
+    if db is not None and connection.source == "console":
+        with Session(db.get_bind()) as own:
+            kind = _choice(own, settings, connection)
+            if kind == "stored":
+                status = model_credential.key_status(own, settings, connection.endpoint)
+                raise Refused(status or NOT_SENT)
+        key = None if kind == "none" else _key(connection, settings)
+    else:
+        # Without the database a blank name could be a typed key, no key, or the server's key.
+        if connection.source == "console" and not connection.secret_ref:
+            raise Refused(UNUSABLE)
+        key = _key(connection, settings)
     if key and ("\r" in key or "\n" in key):
         raise Refused("The model's key holds a line break, so it cannot be sent.")
     # Only a style that sends a session reads the key. A missing or unreadable key drops the
@@ -455,11 +567,14 @@ async def call(purpose: str, subject: tuple[str, str] | None, connection: InForc
     return text
 
 
-async def probe(connection: InForce, settings: Settings) -> dict:
-    """Send one tiny fixed question and say how it went, repeating nothing the endpoint said."""
+async def probe(connection: InForce, settings: Settings, db: Session | None = None) -> dict:
+    """Send one tiny fixed question and say how it went, repeating nothing the endpoint said.
+
+    The question is the saved one. Nothing in the request replaces the saved endpoint or key.
+    """
     try:
         await call("nyctr.test", None, connection, settings, system="Reply with one word.", user="Say: ready",
-                   max_tokens=8)
+                   max_tokens=8, db=db)
     except ModelError as error:
         return {"outcome": error.outcome, "status": error.status}
     return {"outcome": "reachable", "status": None}

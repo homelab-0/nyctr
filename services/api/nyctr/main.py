@@ -7,9 +7,9 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
-from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -544,23 +544,29 @@ def create_app(settings: Settings | None = None):
         return model.describe(db, settings)
 
     @app.put("/api/model")
-    def connect_model(body: Any = Body(None), user=Depends(admin), db: Session = Depends(get_db)):
+    async def connect_model(request: Request, user=Depends(admin), db: Session = Depends(get_db)):
         """Save where the model is, inside the servers and the secret names the operator allows.
 
         Refused in plain words, with nothing stored, when a rule fails. The body is
         read here and not by the framework, so that no refusal repeats what was
         sent: a key typed into the wrong place comes back in no answer. The audit
-        record holds the old and new settings and the secret's name, never a key.
+        record names the credential, the action and the field, never a key.
         """
         if settings.mode == "demo":
             raise HTTPException(409, "The model cannot be connected in the demo workspace")
         try:
-            old, new = model.save(db, settings, model.Connection(**body), user.id)
+            body = model.read_body(await request.body())
+            old, new, record = model.save(db, settings, body, user.id)
         except model.Refused as refusal:
+            db.rollback()
             raise HTTPException(422, f"Not saved. {refusal}") from None
         except (ValueError, TypeError):  # not an object, a field too many or too few, or a value of another type
+            db.rollback()
             raise HTTPException(422, f"Not saved. {model.SHAPE}") from None
-        audit(db, user.id, "model.changed", model.KEY, old=old, new=new)
+        except HTTPException:
+            db.rollback()
+            raise
+        audit(db, user.id, "model.changed", model.KEY, old=old, new=new, **record)
         db.commit()
         return model.describe(db, settings)
 
@@ -570,12 +576,14 @@ def create_app(settings: Settings | None = None):
         connection = model.in_force(db, settings)
         if not connection.connected:
             raise HTTPException(409, connection.unusable or "No model is connected, so there is nothing to test")
-        assistant._throttle(user.id)
+        actor = user.id
+        assistant._throttle(actor)
+        db.rollback()
         try:
-            result = await model.probe(connection, settings)
+            result = await model.probe(connection, settings, db)
         except model.Refused as refusal:
             raise HTTPException(409, f"Not sent. {refusal}") from None
-        audit(db, user.id, "model.tested", model.KEY, **result)
+        audit(db, actor, "model.tested", model.KEY, **result)
         db.commit()
         return result
 
