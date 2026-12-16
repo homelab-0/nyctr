@@ -146,7 +146,8 @@ you provide, that file is used again instead; give a new one if it was lost.
 
 If the old file can still be read, Nyctr keeps it: it renames it to
 `secrets.key.forgotten-<UTC time>` with mode 0600 in the same directory, so a key
-restored from the wrong backup is not lost. A damaged file is never overwritten;
+restored from the wrong backup is not lost. The activity record notes that the
+file was set aside. A damaged file is never overwritten;
 move it away yourself first. Delete the renamed file once you no longer need it.
 
 ### Containers and tests
