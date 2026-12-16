@@ -623,7 +623,7 @@ def describe(db: Session, settings: Settings) -> dict[str, Any]:
     elif source == "server":
         signing = "Notices are signed with the secret named here. The secret stays on the server."
     else:
-        signing = "Notices are sent without a signature. Name a secret to sign them."
+        signing = "Notices are sent without a signature. Paste a signing secret, or name one on the server."
     return {"target": _origin(saved.target), "secret_ref": saved.secret_ref, "unsigned": source == "none",
             "signing": signing, "problem": problem, "editable": settings.mode != "demo",
             "hosts": _hosts(settings), "recent": _recent(db),
@@ -657,7 +657,9 @@ def save(db: Session, settings: Settings, body: PutBody) -> Saved:
     if secret_ref and not SECRET_REF.fullmatch(secret_ref):
         raise Refused("The secret's name must start with NYCTR_NOTICE_SECRET_ and use only capital letters, "
                       "digits and underscores.")
+    previous = _load(db)[0].target
     target = _stored_target(db, settings, body.target)
+    notice_credential.refuse_locked_move(db, previous, target)
     notice_credential.refuse_kept_copy(db, target)
     if notice_credential.present(db):
         if secret_ref:
@@ -904,11 +906,14 @@ async def put_notices(request: Request, user=Depends(admin), db: Session = Depen
         return _save_legacy(user, db, settings, body)
     plan = notice_credential.prepare(body)
     try:
+        previous = _load(db)[0].target
         target = _stored_target(db, settings, plan.target)
     except Refused as refusal:
         raise HTTPException(422, f"Not saved. {refusal}") from None
     name = body.get("secret_ref") if isinstance(body.get("secret_ref"), str) else ""
     notice_credential.refuse_copied(plan, plan.target, target, name)
+    if plan.action != "removed":
+        notice_credential.refuse_locked_move(db, previous, target)
     if plan.api_key is None:
         notice_credential.refuse_kept_copy(db, target)
     _apply(db, settings, user, plan, target)

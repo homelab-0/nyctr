@@ -30,6 +30,7 @@ from .source_credential import (
 
 CHOICE = "Not saved. Choose a saved key, a server secret, or no signature."
 NEED_REMOVE = "Not saved. Remove the saved key before signing another way."
+PASTE = "Not saved. Paste a signing secret."
 NEED_NAME = "Not saved. The secret name has to start with NYCTR_NOTICE_SECRET_."
 FIELD = "signing_secret"
 OWNER = "notices"
@@ -173,7 +174,7 @@ def accept(db: Session, plan: Plan) -> None:
     row = _saved(db)
     exists = row is not None
     if plan.credential == "stored" and plan.action == "kept" and not exists:
-        raise HTTPException(422, NEED_KEY)
+        raise HTTPException(422, PASTE)
     if plan.credential != "stored" and plan.action == "kept" and exists:
         raise HTTPException(422, NEED_REMOVE)
     if plan.action == "removed" and not exists:
@@ -251,6 +252,22 @@ def _named(db: Session, actor: str | None) -> str | None:
         return "an administrator"
     name = person.name.strip() if isinstance(person.name, str) else ""
     return name or "an administrator"
+
+
+def refuse_locked_move(db: Session, previous: str, target: str) -> None:
+    """Refuse a different address while the saved key is locked.
+
+    The key cannot be checked, so it is not written into another path. The same address
+    is left as it is. Removing the key does not call this.
+    """
+    if target == previous or not present(db):
+        return
+    try:
+        value(db)
+    except Locked:
+        raise HTTPException(409, LOCKED) from None
+    except Unusable:
+        return
 
 
 def refuse_kept_copy(db: Session, address: str) -> None:

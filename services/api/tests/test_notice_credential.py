@@ -4,6 +4,7 @@ import json
 import logging
 from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from conftest import live_app, live_signin
@@ -493,3 +494,66 @@ def test_a_typed_key_is_scrubbed_when_the_notice_is_queued(tmp_path, request, ki
             db.commit()
             stored = json.dumps(db.get(Notice, queued.id).payload)
         assert CANARY not in stored
+
+
+@BOTH
+def test_a_fresh_card_asks_for_a_secret_instead_of_a_replacement(tmp_path, request, kind):
+    """Nothing is saved yet, so the card does not talk about replacing a key, and the banner says a secret can be pasted."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, _app_unused, client, headers):
+        shown = client.get("/api/notices", headers=headers).json()["signing"]
+        assert shown == "Notices are sent without a signature. Paste a signing secret, or name one on the server."
+        fresh = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/hook", "credential": "stored", "key_action": "keep", "secret_ref": ""})
+        assert fresh.status_code == 422, fresh.text
+        assert fresh.json()["detail"] == "Not saved. Paste a signing secret."
+        assert "replace the saved one" not in fresh.text and KEY not in fresh.text
+
+
+@BOTH
+def test_a_locked_store_refuses_an_address_change_and_still_removes(tmp_path, request, kind):
+    """A keep or the old card cannot move the address while the key is locked. Removal still can."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        saved = client.put("/api/notices", headers=headers, json=_body(origin))
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["credential"]["revision"]
+        Path(app.state.settings.data_dir, "keys", "secrets.key").write_bytes(b"not a key file\n")
+        moved = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/later", "credential": "stored", "key_action": "keep", "secret_ref": ""})
+        legacy = client.put("/api/notices", headers=headers, json={"target": f"{origin}/legacy", "secret_ref": ""})
+        assert moved.status_code == 409 and moved.json()["detail"] == LOCKED and KEY not in moved.text
+        assert legacy.status_code == 409 and legacy.json()["detail"] == LOCKED and KEY not in legacy.text
+        same = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/hook", "credential": "stored", "key_action": "keep", "secret_ref": ""})
+        assert same.status_code == 200, same.text
+        with app.state.session_factory() as db:
+            assert db.get(Setting, notices.KEY).value["target"] == f"{origin}/hook"
+        removed = client.put("/api/notices", headers=headers, json={
+            "target": f"{origin}/gone", "credential": "none", "key_action": "remove", "secret_ref": "",
+            "expected_secret_revision": revision})
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["unsigned"] is True and _rows(app) == [] and KEY not in removed.text
+
+
+@BOTH
+def test_replace_between_open_and_revision_read(tmp_path, request, kind, monkeypatch):
+    """A replace that commits as the key opens must not send the key that was just replaced."""
+    with _desk(tmp_path, request, kind, [204, 204]) as (server, origin, app, client, headers):
+        revision = client.put("/api/notices", headers=headers, json=_body(origin)).json()["credential"]["revision"]
+        _queue(app)
+        real = notices.notice_credential.value
+        fired = []
+
+        def opened_then_replaced(db):
+            key = real(db)
+            if not fired:
+                fired.append(1)
+                done = client.put("/api/notices", headers=headers, json=_body(
+                    origin, api_key=OTHER, expected_secret_revision=revision))
+                assert done.status_code == 200, done.text
+            return key
+
+        monkeypatch.setattr(notices.notice_credential, "value", opened_then_replaced)
+        notices.deliver_due(app.state.session_factory, app.state.settings)
+        assert fired
+        for hit in server.hits:
+            assert not notices.verify(KEY, hit["body"], hit["headers"].get("x-nyctr-signature", ""))
