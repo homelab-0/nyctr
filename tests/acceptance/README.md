@@ -43,6 +43,11 @@ lacks a name the fixture now needs. The start then stops at the certificate step
 with "Test certificates expired or changed; reset the acceptance volumes"; reset
 them as shown under Logs, shutdown, and reset.
 
+Nyctr has a named data volume, `nyctr-data`, at `/var/lib/nyctr`, the same as the
+production Compose file. It holds the key that protects typed keys, so the Saved
+keys card is ready and typed keys can be tested here. `down -v` removes it with
+the other volumes.
+
 For a different local port, set both the Compose port and checker URL:
 
 ```sh

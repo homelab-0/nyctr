@@ -129,6 +129,39 @@ make a new key or re-encrypt until both have finished. Rotating the key replaces
 the old one, so after any rotation take a new key backup straight away. A
 database backup made before the rotation needs the old key.
 
+The database backup is a custom-format dump. From the repository root, with the
+production Compose file and env file (`NYCTR` stands for that command below):
+
+```sh
+NYCTR="docker compose --env-file .env.production -f compose.yaml -f deploy/compose/compose.production.yaml"
+$NYCTR exec -T database pg_dump -Fc -U nyctr nyctr > nyctr.dump
+```
+
+To restore into a new Nyctr, in this order. Keep `nyctr.dump` and `secrets.key` in
+the current folder. The database is reachable only on the Compose network, so
+both steps run through Compose:
+
+```sh
+# 1. Restore the database first.
+$NYCTR up -d database
+$NYCTR exec -T database pg_restore --clean --if-exists -U nyctr -d nyctr < nyctr.dump
+
+# 2. Put the key file into the new data volume before Nyctr starts. A new volume
+#    is already owned by 10001 with mode 0700, and this runs as that user. The
+#    keys folder is 0700 and the file is 0600.
+$NYCTR run --rm -T --no-deps --entrypoint sh nyctr -c '
+  umask 077 && mkdir -p /var/lib/nyctr/keys && cat > /var/lib/nyctr/keys/secrets.key' < secrets.key
+
+# 3. Then start Nyctr.
+$NYCTR up --build -d
+```
+
+If the order is reversed, Nyctr starts without the key file. Where the database
+already holds saved keys, it starts locked and makes no key. On an empty database
+it makes a key of its own, and once the database is restored it is locked with a
+different key. In both cases, put the key file in as in step 2 and restart Nyctr
+with `$NYCTR restart nyctr`. A key it made in the meantime is replaced by the file.
+
 **If the key is lost, every typed key is gone for good.** Nyctr keeps running.
 Sources, the model and notices that used a typed key then need it typed again,
 after an administrator chooses **Forget saved keys** (below). Server secrets are

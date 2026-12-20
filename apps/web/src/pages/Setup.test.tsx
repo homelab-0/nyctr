@@ -161,6 +161,27 @@ describe('access rule in Setup', () => {
   }
   const tier = async (name: string) => within(await screen.findByRole('region', { name }));
 
+  it('names each source id once, as the setting takes it, when changes are switched off', async () => {
+    const source = (id: string, provider: string, provider_name: string) => ({
+      id,
+      name: id,
+      provider,
+      provider_name,
+      changes: ['unblock_domain'],
+      write_mode: 'disabled' as const,
+    });
+    const read = { ...rules, writes: { ...rules.writes, access: 'disabled' as const } };
+    read.sources = [
+      source('a', 'unifi_network', 'UniFi Network'),
+      source('b', 'nextdns', 'NextDNS'),
+      source('c', 'nextdns', 'NextDNS'),
+      source('d', 'unifi_network', 'UniFi Network'),
+    ];
+    mockApi({ 'GET /rules': read });
+    render(<Setup params={new URLSearchParams('tab=rule')} />);
+    expect(await screen.findByText(/integration \(unifi_network, nextdns\) in/)).toBeDefined();
+  });
+
   it('says which kinds of block can open by themselves and which always come to the administrator', async () => {
     const { user } = openRule();
     const ads = await tier('Advertising and tracker lists');

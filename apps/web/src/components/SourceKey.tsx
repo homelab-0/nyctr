@@ -176,8 +176,8 @@ export function SourceKeyFields(p: Props) {
             </p>
           )}
           <Field
-            label={`Credential environment reference${p.nameLocked ? ' (cannot be changed)' : ''}`}
-            hint={`${p.secretHint} It stays on the server: enter the name of its environment variable, not the secret itself.`}
+            label={`Server secret name${p.nameLocked ? ' (cannot be changed)' : ''}`}
+            hint={`${p.secretHint} It stays on the server. Enter the name the server's operator gave the secret, not the secret itself.`}
           >
             <input
               ref={nameField}

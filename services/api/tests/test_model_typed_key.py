@@ -18,7 +18,7 @@ from test_collection_store import POSTGRES, postgres_database
 from nyctr import model, model_credential
 from nyctr.config import Settings
 from nyctr.main import create_app
-from nyctr.model_credential import BOUND, COPIED, NEED_REMOVE, RELOAD
+from nyctr.model_credential import BOUND, COPIED, EMPTY_KEY, NEED_REMOVE, RELOAD, SPACED_KEY
 from nyctr.models import Audit, Secret, Setting
 from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
 
@@ -164,6 +164,18 @@ def test_a_member_a_portal_session_a_missing_token_a_demo_and_a_wrong_origin_can
         refused = client.put("/api/model", headers=signin(client), json=typed(CANARY))
         assert refused.status_code == 409 and CANARY not in refused.text
     assert saved_secret(app) == before and endpoint.requests == []
+
+
+def test_an_empty_key_and_a_key_with_a_space_are_refused_in_their_own_words(tmp_path, request, engine_kind, endpoint):
+    """Both are refused over HTTP with their own sentence, nothing is echoed and nothing is saved."""
+    app = installation(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        empty = client.put("/api/model", headers=headers, json=typed("", revision=None))
+        assert empty.status_code == 422 and empty.json()["detail"] == EMPTY_KEY
+        spaced = client.put("/api/model", headers=headers, json=typed("two words", revision=None))
+        assert spaced.status_code == 422 and spaced.json()["detail"] == SPACED_KEY
+        assert "two words" not in spaced.text and saved_secret(app) is None and saved_setting(app) is None
 
 
 def test_a_stale_or_missing_revision_writes_nothing(tmp_path, request, engine_kind, endpoint):

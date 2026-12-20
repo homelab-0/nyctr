@@ -106,6 +106,8 @@ services:
       NYCTR_PROVIDER_WRITES: ${NYCTR_ACCEPTANCE_WRITES:-}
     volumes:
       - test-certificates:/acceptance-certs:ro
+      # Where Nyctr keeps the key for typed keys, as deploy/ does. Without it, typed keys are unavailable.
+      - nyctr-data:/var/lib/nyctr
     depends_on:
       database:
         condition: service_healthy
@@ -149,4 +151,5 @@ networks:
 
 volumes:
   acceptance-data:
+  nyctr-data:
   test-certificates:
