@@ -13,6 +13,7 @@ from nyctr.database import (
     _V7_TABLES,
     _V9_TABLES,
     _V10_TABLES,
+    _starts_write,
     make_engine,
     migrate,
     session_factory,
@@ -671,3 +672,17 @@ def test_a_sqlite_requests_rebuild_stopped_after_the_rename_keeps_every_row_and_
         assert sorted(map(repr, connection.execute(text("SELECT id, domain FROM access_requests")).all())) == stored
         assert connection.execute(select(SchemaVersion.version).order_by(SchemaVersion.version.desc())).scalar() == 10
     engine.dispose()
+
+
+@pytest.mark.parametrize("statement, writes", [
+    ("-- note\nINSERT INTO t VALUES (1)", True),
+    ("/* note */ /* more */\n  CREATE TABLE t (a)", True),
+    ("SAVEPOINT sp", True),
+    ("", False),
+    ("   \n-- only a comment", False),
+    ("/* unfinished", False),
+    ("-- INSERT\nSELECT 1", False),
+])
+def test_a_statement_starts_a_sqlite_transaction_only_when_it_writes(statement, writes):
+    """Leading whitespace and comments are skipped, and a blank statement is not a write."""
+    assert _starts_write(statement) is writes

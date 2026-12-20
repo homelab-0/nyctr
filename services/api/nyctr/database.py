@@ -1,5 +1,7 @@
 """Versioned schema initialization. Future migrations must be explicit functions."""
 
+import re
+
 from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -284,7 +286,15 @@ def _upgrade_to_9(connection):
 
 
 # Statements that start a SQLite transaction. The driver's own mode covers the first four but not DDL.
-_WRITES = {"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP"}
+_WRITES = {"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP", "SAVEPOINT"}
+# The first keyword of a statement, after any whitespace and any -- or /* */ comments.
+_FIRST_WORD = re.compile(r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*([A-Za-z]+)", re.DOTALL)
+
+
+def _starts_write(statement: str) -> bool:
+    """True when the statement writes or changes the schema. An empty statement does neither."""
+    found = _FIRST_WORD.match(statement)
+    return found is not None and found.group(1).upper() in _WRITES
 
 
 def make_engine(database_url: str):
@@ -319,7 +329,7 @@ def make_engine(database_url: str):
             to the commit, is in that transaction. Nothing begins when one is already open.
             """
             raw = connection.connection.driver_connection
-            if not raw.in_transaction and statement.lstrip().split(None, 1)[0].upper() in _WRITES:
+            if not raw.in_transaction and _starts_write(statement):
                 raw.execute("BEGIN")
     return engine
 
