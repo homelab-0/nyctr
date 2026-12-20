@@ -42,6 +42,7 @@ describe('saved keys card', () => {
       screen.getByText('2 saved keys: 1 for sources, 1 for the model and none for notices.'),
     ).toBeDefined();
     expect(screen.getByRole('button', { name: 'Make a new key' })).toBeDefined();
+    expect(screen.queryByText(/first line of the key file/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Re-encrypt saved keys' })).toBeNull();
     expect(document.body.textContent).not.toContain(CANARY);
   });
@@ -73,6 +74,7 @@ describe('saved keys card', () => {
     const calls = renderCard(server, { 'POST /secrets/reencrypt': server });
     expect(await screen.findByText(/Key from the server/)).toBeDefined();
     expect(screen.queryByRole('button', { name: 'Make a new key' })).toBeNull();
+    expect(screen.getByText(/new key on the first line of the key file/)).toBeDefined();
     await userEvent.setup().click(screen.getByRole('button', { name: 'Re-encrypt saved keys' }));
     expect(
       await screen.findByText(

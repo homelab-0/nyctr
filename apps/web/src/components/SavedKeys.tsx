@@ -176,6 +176,12 @@ export function SavedKeys() {
           </button>
         )}
         {server && (
+          <p className="aside">
+            Before you re-encrypt, put the new key on the first line of the key file and the current
+            key on the second.
+          </p>
+        )}
+        {server && (
           <button
             type="button"
             className="button secondary full"

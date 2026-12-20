@@ -33,6 +33,8 @@ NEED_REMOVE = "Not saved. Remove the saved key before signing another way."
 PASTE = "Not saved. Paste a signing secret."
 NEED_NAME = "Not saved. The secret name has to start with NYCTR_NOTICE_SECRET_."
 FIELD = "signing_secret"
+EMPTY_KEY = "Not saved. Type the key."
+SPACED_KEY = "Not saved. A key has no spaces in it."
 OWNER = "notices"
 OWNER_ID = "signing"
 # The secret only computes a signature, so a new address keeps it. The column stores the hash.
@@ -93,12 +95,14 @@ def _appears(key: str, *fields) -> bool:
 
 def _typed_key(value) -> str:
     """Accept one visible key. Do not trim it, and do not repeat it in the refusal."""
+    if isinstance(value, str) and value == "":
+        raise HTTPException(422, EMPTY_KEY)
     if not isinstance(value, str) or value == "[stored]" or _MASK.fullmatch(value):
         raise HTTPException(422, NOT_A_KEY)
     if _REFERENCE.fullmatch(value):
         raise HTTPException(422, LOOKS_LIKE)
     if VISIBLE.fullmatch(value) is None:
-        raise HTTPException(422, NOT_A_KEY)
+        raise HTTPException(422, SPACED_KEY if re.search(r"\s", value) else NOT_A_KEY)
     return value
 
 
