@@ -11,6 +11,7 @@ from sqlalchemy import select
 from test_key_rotation import CANARY, ENGINES, FORGET, WORD, _app, _audit, _model, _source, _write
 
 from nyctr import model_credential, notice_credential, secret_key, secret_store
+from nyctr.main import create_app
 from nyctr.models import Setting
 from nyctr.source_credential import binding_for
 
@@ -81,13 +82,15 @@ def test_a_typed_key_is_used_right_after_a_lost_volume_forget(tmp_path, request,
         assert _audit(app, "secrets.forgotten")["details"]["file"] == "none to set aside"
 
 
-def test_nothing_is_made_where_the_key_would_not_last(tmp_path, request):
+def test_nothing_is_made_where_the_key_would_not_last(tmp_path, request, monkeypatch):
     """A required mount that is missing keeps the old answer: restart, do not write a key to the wrong disk."""
     app, data = _app(tmp_path, request, "sqlite")
     with TestClient(app) as client:
         headers = live_signin(client)
         assert _source(client, headers, "Before").status_code == 201
         app.state.settings.data_dir_mounted = True
+        # Whatever the host's layout, this data directory is not on a volume of its own.
+        monkeypatch.setattr(secret_key, "_separate_mount", lambda _data_dir: False)
         forgotten = client.post(FORGET, headers=headers, json=WORD)
         assert forgotten.status_code == 200, forgotten.text
         assert forgotten.json()["state"] == "unavailable"
@@ -146,3 +149,29 @@ def test_a_key_that_is_still_locked_with_saved_keys_still_says_to_restore(tmp_pa
             secret_store._path_or_locked(db, settings)
         assert str(locked.value) == secret_store.LOCKED
         assert db.scalars(select(Setting)).first() is not None
+
+
+def test_a_key_that_could_not_be_written_leaves_nothing_that_blocks_the_next_start(tmp_path, request, monkeypatch):
+    """A half-written file would read as damaged and stop the restart the card asks for."""
+    app, data = _app(tmp_path, request, "sqlite")
+    key = data / "keys" / "secrets.key"
+    real = secret_key._initialize_at
+
+    def fail(dir_fd, name):
+        import os
+        os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd))
+        raise OSError("disk full")
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Before").status_code == 201
+        monkeypatch.setattr(secret_key, "_initialize_at", fail)
+        forgotten = client.post(FORGET, headers=headers, json=WORD)
+        assert forgotten.status_code == 200, forgotten.text
+        assert forgotten.json()["note"] == secret_store.RENEW_NOTE and CANARY not in forgotten.text
+        assert not key.exists()
+        monkeypatch.setattr(secret_key, "_initialize_at", real)
+    with TestClient(create_app(app.state.settings)) as again:
+        headers = live_signin(again)
+        assert again.get("/api/secrets/status", headers=headers).json()["state"] == "ready"
+        assert key.is_file()

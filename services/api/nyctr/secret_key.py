@@ -628,6 +628,29 @@ def make_under_hold(path: str | Path) -> bool:
     return wrote
 
 
+def discard_unfinished(path: str | Path) -> bool:
+    """Remove a regular file this hold's own failed attempt left behind, so the next start can make one.
+
+    Only meant for a path that was missing when the hold began: the hold keeps every other writer out,
+    so anything regular there now came from that attempt. Returns True when the name is gone.
+    """
+    name = _path(path)
+    if not getattr(_rotation, "held", False):
+        return False
+    _data_fd, keys_fd = _rotation.fds
+    try:
+        found = os.lstat(name.name, dir_fd=keys_fd)
+        if not stat.S_ISREG(found.st_mode):
+            return False
+        os.unlink(name.name, dir_fd=keys_fd)
+        os.fsync(keys_fd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def on_separate_mount(data_dir: str) -> bool:
     """Whether the data directory is on its own lasting filesystem, the test startup applies."""
     return _separate_mount(data_dir)

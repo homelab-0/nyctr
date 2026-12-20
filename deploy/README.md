@@ -198,8 +198,9 @@ Choose **Forget saved keys** on the card and type the word `forget`. It removes
 every saved key and its check in one step, and is recorded in the activity record
 without any key. Affected sources, the model and notices then ask for their key
 to be typed again. Nyctr makes its new key straight away, so typing works without
-a restart. If it cannot (for example the data directory is not on its own volume
-when one is required), the card says to restart Nyctr, which then makes the key.
+a restart. If it cannot, the card says to restart Nyctr, which then makes the key. A
+required volume that is missing is the exception: put the volume back before the
+restart, because Nyctr makes no key where it would not last.
 Nyctr never makes a key file you named: that file is used again, and if it was
 lost the card says to give Nyctr a new key file and restart.
 

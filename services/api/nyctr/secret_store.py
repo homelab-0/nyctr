@@ -612,6 +612,10 @@ def renew_key(db: Session, settings: Settings) -> bool:
         secret_key.make_under_hold(path)
         token = secret_key.seal(CHECK_PLAIN, path).decode()
     except secret_key.KeyUnavailable:
+        # A half-written file would read as damaged and block the next start. The path was missing
+        # when this hold began, so what is there now is this attempt's own.
+        if secret_key.file_state(path) != "missing" and not secret_key.discard_unfinished(path):
+            raise Refused(secret_key.DAMAGED) from None
         raise Refused(RENEW_NOTE) from None
     current = db.get(Setting, CHECK_KEY)
     if current is None:
