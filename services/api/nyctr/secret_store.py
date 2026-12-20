@@ -233,6 +233,23 @@ def _path_or_locked(db: Session, settings: Settings) -> str:
     return path
 
 
+def retype(db: Session, settings: Settings | None = None) -> str:
+    """The sentence for a typed key that is gone. It says to type it again only when typing would work.
+
+    Where typing is refused, this is the sentence the status read and the refusal already give.
+    """
+    settings = settings if settings is not None else db.info.get("settings")
+    if settings is None:
+        return UNUSABLE
+    try:
+        _path_or_locked(db, settings)
+    except Locked as error:
+        return str(error)
+    except Unusable:
+        pass
+    return UNUSABLE
+
+
 def _why_locked(settings: Settings, count: int, check: str, path: str, decision: secret_key.Decision) -> str:
     """The sentence for a key that cannot be used. With nothing saved there is no file to restore."""
     if count:
@@ -243,6 +260,12 @@ def _why_locked(settings: Settings, count: int, check: str, path: str, decision:
     if decision.message == secret_key.NOWHERE:
         return secret_key.NOWHERE
     return NO_KEY if secret_key.file_state(path) == "missing" else LOCKED
+
+
+def _nowhere(db: Session, settings: Settings, path: str) -> bool:
+    """Whether the status read says Nyctr has nowhere lasting to keep its key."""
+    count, check, opened = _facts(db, path)
+    return _live(settings, count, check, opened, inspect=True).message == secret_key.NOWHERE
 
 
 def _release_save(session: Session, transaction) -> None:
@@ -576,6 +599,9 @@ def forget(db: Session, settings: Settings, actor: str) -> str:
         try:
             secret_key.hold_for_rotation(path, create=not settings.secret_key_file)
         except secret_key.KeyUnavailable as error:
+            # With nowhere lasting to keep a key there is no file to restore. Say what the status says.
+            if not isinstance(error, (secret_key.KeyBusy, secret_key.KeyRefused)) and _nowhere(db, settings, path):
+                raise Refused(secret_key.NOWHERE) from None
             raise _refused(error) from None
         # The hold is taken and nothing has been deleted yet. A test stops here, before the write.
         secret_key._checkpoint("forget-held")

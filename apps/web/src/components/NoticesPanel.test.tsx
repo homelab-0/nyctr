@@ -257,12 +257,17 @@ describe('the Notices card in Setup', () => {
   it('shows a saved key without its value, and sends a replacement only when one is typed', async () => {
     const calls = mockApi({
       'GET /notices': () => savedKey,
-      'PUT /notices': (body: unknown) => ({ ...savedKey, ...(body as object) }),
+      'PUT /notices': () => ({
+        ...savedKey,
+        credential: { ...savedKey.credential, revision: 'rev-2' },
+      }),
     });
     const user = userEvent.setup();
     render(<NoticesPanel />);
     expect(await screen.findByText(/Key saved/)).toBeDefined();
     expect(screen.getByText(/by Sam/)).toBeDefined();
+    expect(screen.queryByLabelText(/^Signing secret/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Replace key' }));
     const field = screen.getByLabelText(/^Signing secret/) as HTMLInputElement;
     expect(field.value).toBe('');
     expect(field.type).toBe('password');
@@ -280,7 +285,7 @@ describe('the Notices card in Setup', () => {
         expected_secret_revision: 'rev-1',
       },
     ]);
-    expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
+    expect(screen.queryByLabelText(/^Signing secret/)).toBeNull();
     expect(document.body.textContent).not.toContain('fabricated-notice-key-typed');
   });
 
@@ -320,6 +325,7 @@ describe('the Notices card in Setup', () => {
     });
     const user = userEvent.setup();
     render(<NoticesPanel />);
+    await user.click(await screen.findByRole('button', { name: 'Replace key' }));
     const field = await screen.findByLabelText(/^Signing secret/);
     await user.type(field, 'fabricated-notice-key-typed');
     await user.click(screen.getByRole('button', { name: 'Save' }));
@@ -327,22 +333,25 @@ describe('the Notices card in Setup', () => {
     expect(screen.queryByText(/Reload and try again/)).toBeNull();
     await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
     expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(1);
-    expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
+    expect(screen.queryByLabelText(/^Signing secret/)).toBeNull();
   });
 
   it('drops a typed secret when the choice changes, and does not store it in the browser', async () => {
     mockApi({ 'GET /notices': () => savedKey });
     const user = userEvent.setup();
     const view = render(<NoticesPanel />);
+    await user.click(await screen.findByRole('button', { name: 'Replace key' }));
     const field = (await screen.findByLabelText(/^Signing secret/)) as HTMLInputElement;
     await user.type(field, 'fabricated-notice-key-typed');
     expect(JSON.stringify(localStorage)).not.toContain('fabricated-notice-key-typed');
     expect(JSON.stringify(sessionStorage)).not.toContain('fabricated-notice-key-typed');
     await user.selectOptions(screen.getByLabelText(/^Signing/, { selector: 'select' }), 'none');
     await user.selectOptions(screen.getByLabelText(/^Signing/, { selector: 'select' }), 'stored');
+    await user.click(screen.getByRole('button', { name: 'Replace key' }));
     expect((screen.getByLabelText(/^Signing secret/) as HTMLInputElement).value).toBe('');
     view.unmount();
     render(<NoticesPanel />);
+    await user.click(await screen.findByRole('button', { name: 'Replace key' }));
     expect(((await screen.findByLabelText(/^Signing secret/)) as HTMLInputElement).value).toBe('');
   });
 
@@ -368,11 +377,13 @@ describe('the Notices card in Setup', () => {
     await user.type(address, 'https://hooks.example/two');
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await screen.findByText('Saved.');
+    await user.click(screen.getByRole('button', { name: 'Replace key' }));
     await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-one');
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await screen.findByText('Someone else saved this first. Try again.');
     expect(screen.queryByText(/Reload and try again/)).toBeNull();
     await waitFor(() => expect(calls.filter((call) => call.method === 'GET')).toHaveLength(2));
+    await user.click(screen.getByRole('button', { name: 'Replace key' }));
     await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-two');
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(3));
@@ -446,5 +457,48 @@ describe('the Notices card in Setup', () => {
     const chip = (await screen.findByText('Key saved')).closest('.key-chip')!;
     expect(chip.classList.contains('problem')).toBe(false);
     expect(chip.querySelector('svg')).not.toBeNull();
+  });
+
+  it('has Replace key and Remove key, and removes the key with the same request the choice makes', async () => {
+    const calls = mockApi({
+      'GET /notices': () => savedKey,
+      'PUT /notices': () => ({ ...empty, target: 'https://hooks.example' }),
+    });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    await screen.findByText('Key saved');
+    expect(screen.getByRole('button', { name: 'Replace key' })).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Remove key' }));
+    expect(screen.getByText('The saved key will be deleted when you save.')).toBeDefined();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Saved.')).toBeDefined();
+    expect(calls.filter((call) => call.method === 'PUT').map((call) => call.body)).toEqual([
+      {
+        target: 'https://hooks.example',
+        secret_ref: '',
+        credential: 'none',
+        key_action: 'remove',
+        expected_secret_revision: 'rev-1',
+      },
+    ]);
+  });
+
+  it('goes back to the saved key when Keep the saved key is pressed', async () => {
+    mockApi({ 'GET /notices': () => savedKey });
+    const user = userEvent.setup();
+    render(<NoticesPanel />);
+    await user.click(await screen.findByRole('button', { name: 'Replace key' }));
+    await user.type(screen.getByLabelText(/^Signing secret/), 'fabricated-notice-key-typed');
+    await user.click(screen.getByRole('button', { name: 'Keep the saved key' }));
+    expect(screen.queryByLabelText(/^Signing secret/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Replace key' })).toBeDefined();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows the saved date the way the Model and Source cards do', async () => {
+    mockApi({ 'GET /notices': () => savedKey });
+    render(<NoticesPanel />);
+    await screen.findByText('Key saved');
+    expect(document.body.textContent).toContain('Saved 16 Nov 2026');
   });
 });

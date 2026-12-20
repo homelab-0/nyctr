@@ -65,7 +65,7 @@ from sqlalchemy.orm import Session
 from . import __version__, model_credential
 from .config import Settings
 from .models import Setting, utcnow
-from .secret_store import LOCKED_TEXTS, UNUSABLE, Locked, Unusable, hold_save
+from .secret_store import LOCKED_TEXTS, UNUSABLE, Locked, Unusable, hold_save, retype
 from .secret_store import Refused as StoreRefused
 
 KEY = "model_connection"
@@ -354,6 +354,7 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
     current = row.value if row is not None else None
     old = asdict(in_force(db, settings))
     model_credential.accept(db, plan, current=current, address=connection.endpoint)
+    had_key = model_credential.has_key(db)
     try:
         model_credential.write(db, settings, plan, connection.endpoint, actor)
     except (Locked, StoreRefused) as error:
@@ -367,7 +368,7 @@ def save(db: Session, settings: Settings, body: dict, actor: str) -> tuple[dict,
     row.value = stored
     row.updated_at = utcnow()
     row.updated_by = actor
-    return old, connection.model_dump(), model_credential.recorded(plan.credential, plan.action)
+    return old, connection.model_dump(), model_credential.recorded(plan.credential, plan.action, had_key)
 
 
 def problem(connection: InForce, settings: Settings, db: Session | None = None) -> str | None:
@@ -509,7 +510,7 @@ def _open_choice(db: Session, settings: Settings, current: InForce) -> str | Non
         except Locked as error:
             raise Refused(str(error)) from None
         except Unusable:
-            raise Refused(UNUSABLE) from None
+            raise Refused(retype(db, settings)) from None
     if kind == "none":
         return None
     if kind == "reference":

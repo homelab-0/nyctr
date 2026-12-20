@@ -36,7 +36,7 @@ from .config import Settings
 from .deps import admin, get_db
 from .models import AccessRequest, Lease, Notice, Observation, Setting, User, uid, utc, utcnow
 from .redact import clean
-from .secret_store import FORGOTTEN, UNUSABLE, Locked, Unusable
+from .secret_store import FORGOTTEN, Locked, Unusable, retype
 from .secret_store import Refused as StoreRefused
 from .security import audit
 
@@ -183,19 +183,19 @@ def _load(db: Session) -> tuple[Saved, str | None]:
     row = db.get(Setting, KEY)
     forgotten = _forgotten(db)
     if row is None:
-        return Saved(), UNUSABLE if forgotten else None
+        return Saved(), retype(db) if forgotten else None
     try:
         saved = Saved.model_validate(row.value)
     except ValidationError:
         return Saved(), "The saved notice setting cannot be read, so nothing is sent."
     source = notice_credential.mode(saved.credential, saved.secret_ref, notice_credential.present(db))
     if source == "none":
-        return saved, UNUSABLE if forgotten else None
+        return saved, retype(db) if forgotten else None
     if source == "stored":
         problem = notice_credential.metadata(
             db, credential=saved.credential, secret_ref=saved.secret_ref)["problem"]
         if forgotten and problem:
-            return saved, UNUSABLE
+            return saved, retype(db)
         return saved, problem
     if not saved.secret_ref or not SECRET_REF.fullmatch(saved.secret_ref):
         return saved, "The secret's name is not one Nyctr can read, so nothing is sent."
@@ -895,9 +895,10 @@ def _apply(db: Session, settings: Settings, actor: str, plan: notice_credential.
     try:
         _put_setting(db, saved)
         notice_credential.accept(db, plan)
+        had_key = notice_credential.present(db)
         notice_credential.write(db, settings, plan, actor)
         audit(db, actor, "notices.changed", KEY, address=_origin(saved.target),
-              **notice_credential.recorded(plan.credential, plan.action))
+              **notice_credential.recorded(plan.credential, plan.action, had_key))
         db.commit()
     except (Locked, Unusable, StoreRefused) as error:
         db.rollback()

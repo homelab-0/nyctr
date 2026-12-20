@@ -555,4 +555,32 @@ describe('Activity rows about saved keys', () => {
     expect(kept.textContent).toContain('1 field changed');
     expect(kept.textContent).not.toContain('key was');
   });
+
+  it('says a key was saved for a first save and replaced only when one was there', async () => {
+    mockApi({
+      'GET /audit': [
+        event('a', 'integration.created', {
+          name: 'Office DNS',
+          credential: 'stored',
+          key_action: 'saved',
+        }),
+        event('b', 'model.changed', { credential: 'stored', key_action: 'saved' }),
+        event('c', 'notices.changed', {
+          credential: 'stored',
+          key_action: 'replaced',
+          address: 'https://hook.example',
+        }),
+      ],
+      'GET /users': [{ id: 'admin', name: 'Alex' }],
+      'GET /integrations': [],
+    });
+    render(<Activity />);
+    const source = (await screen.findByText('Added the source Office DNS')).closest('tr')!;
+    expect(source.textContent).toContain('a key was saved');
+    expect(source.textContent).not.toContain('replaced');
+    const model = screen.getByText('Changed the model connection').closest('tr')!;
+    expect(model.textContent).toContain('a key was saved');
+    const notices = screen.getByText('Changed where notices are sent').closest('tr')!;
+    expect(notices.textContent).toContain('a key was replaced');
+  });
 });

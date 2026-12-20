@@ -198,7 +198,7 @@ def _save_new_integration(factory, settings: Settings, actor: str, body: dict) -
         _apply_secret(db, lambda: source_credential.accept_revision(db, row.id, prepared.plan))
         _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, actor))
         audit(db, actor, "integration.created", row.id, provider=row.provider, name=row.name,
-              **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
+              **source_credential.recorded(prepared.plan.credential, prepared.plan.action, False))
         db.commit()
         return integration_json(row, db)
 
@@ -251,13 +251,15 @@ def _save_edited_integration(factory, settings: Settings, actor: str, integratio
             db.rollback()
             return integration_json(row, db)
         row.name, row.config, row.secret_ref = prepared.name, config, prepared.plan.secret_ref
+        had_key = source_credential.has_secret(db, integration_id)
         _apply_secret(db, lambda: source_credential.write(db, settings, row, prepared.plan, actor))
         retest = moves or prepared.plan.action in {"replaced", "removed"}
         if retest:
             row.status, row.last_error = "configured", None
             clear_lease(row)
         audit(db, actor, "integration.updated", integration_id, provider=row.provider, fields=fields,
-              retest=retest, **source_credential.recorded(prepared.plan.credential, prepared.plan.action))
+              retest=retest,
+              **source_credential.recorded(prepared.plan.credential, prepared.plan.action, had_key))
         db.commit()
         return integration_json(row, db)
 

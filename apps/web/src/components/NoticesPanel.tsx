@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, TriangleAlert } from 'lucide-react';
+import { Check, KeyRound, TriangleAlert } from 'lucide-react';
 import { ApiError, api, post, put, useApi } from '../api';
+import { when } from '../lib/format';
 import { savedKeysChanged, watchForgottenKeys, whenForgottenSettled } from '../lib/key-cards';
 import { failureText } from '../lib/schedule';
 import { ErrorState, Field, InlineError, Loading, Notice, Panel, Success } from './ui';
@@ -78,6 +79,7 @@ export function NoticesPanel() {
   const [secretRef, setSecretRef] = useState('');
   const [choice, setChoice] = useState<Choice | null>(null);
   const [draft, setDraft] = useState('');
+  const [replacing, setReplacing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -126,6 +128,7 @@ export function NoticesPanel() {
     : 'Only a public HTTPS address. Whoever runs this server can list another in NYCTR_NOTICE_HOSTS.';
   const pick = (next: Choice) => {
     setChoice(next);
+    setReplacing(false);
     setDraft('');
     setNote(null);
   };
@@ -136,7 +139,10 @@ export function NoticesPanel() {
     setBusy(kind);
     setError(null);
     setNote(null);
-    if (kind === 'save') setDraft('');
+    if (kind === 'save') {
+      setDraft('');
+      setReplacing(false);
+    }
     const keepDraft = (next: Notices) => {
       setSaved(next);
       setTarget((value) => (value === sentTarget ? next.target : value));
@@ -231,7 +237,7 @@ export function NoticesPanel() {
             <option value="none">Don't sign</option>
           </select>
         </Field>
-        {shown === 'stored' && (
+        {shown === 'stored' && (!credential?.saved || replacing) && (
           <Field
             label="Signing secret"
             hint="Paste the secret. Nyctr saves it and does not show it again."
@@ -276,14 +282,50 @@ export function NoticesPanel() {
                 {credential.problem ? 'Key saved, but not usable' : 'Key saved'}
               </span>
               <span className="tiny muted">
-                {credential.saved_at ? (
-                  <time dateTime={credential.saved_at}>
-                    {new Date(credential.saved_at).toLocaleString()}
-                  </time>
-                ) : null}
+                Saved{' '}
+                <time dateTime={credential.saved_at ?? undefined}>{when(credential.saved_at)}</time>
                 {savedByWords(credential.saved_by)}
               </span>
             </span>
+          </p>
+        )}
+        {shown === 'stored' && credential?.saved && (
+          <div className="model-key-actions">
+            {!replacing ? (
+              <button
+                type="button"
+                className="button secondary small"
+                disabled={!now.editable}
+                onClick={() => setReplacing(true)}
+              >
+                <KeyRound size={14} />
+                Replace key
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => {
+                  setDraft('');
+                  setReplacing(false);
+                }}
+              >
+                Keep the saved key
+              </button>
+            )}
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={!now.editable}
+              onClick={() => pick('none')}
+            >
+              Remove key
+            </button>
+          </div>
+        )}
+        {shown !== 'stored' && credential?.saved && credential.source === 'stored' && (
+          <p className="tiny muted" role="status">
+            The saved key will be deleted when you save.
           </p>
         )}
         <p className="aside">{hosts}</p>

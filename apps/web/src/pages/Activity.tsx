@@ -69,6 +69,7 @@ const ABOUT_A_SOURCE: Record<string, (name: string) => string> = {
 
 /** What was done to a saved key when a row also changed settings. A kept key says nothing. */
 const KEY_DONE: Record<string, string> = {
+  saved: 'a key was saved',
   replaced: 'a key was replaced',
   removed: 'a key was removed',
 };

@@ -35,6 +35,17 @@ export function left(value: string | null | undefined, now = Date.now()) {
   return minutes % 60 ? `${hours} hr ${minutes % 60} min left` : `${hours} hr left`;
 }
 
+/** The day a key was saved, as "20 Dec 2026". The console shows every saved-key date this way. */
+export const when = (value: string | null) =>
+  value
+    ? new Date(value).toLocaleDateString('en-GB', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      })
+    : 'an unknown date';
+
 /** A clock time in the viewer's locale. */
 export const clock = (value: string) =>
   new Date(value).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });

@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from .models import utc
-from .secret_store import CONFLICT, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put
+from .secret_store import CONFLICT, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put, retype
 
 NOT_A_KEY = "Not saved. That value is not a key that can be saved."
 EMPTY_KEY = "Not saved. Type the key."
@@ -200,6 +200,11 @@ def _saved(db: Session) -> dict | None:
     return describe(db, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD)
 
 
+def has_key(db: Session) -> bool:
+    """Say whether the model has a saved key, without opening it."""
+    return _saved(db) is not None
+
+
 def _current_kind(current) -> str:
     if not isinstance(current, dict):
         return "server"
@@ -267,7 +272,7 @@ def open_key(db: Session, settings, address: str) -> str:
 def key_status(db: Session, settings, address: str) -> str | None:
     """Why the saved key cannot be used, or None when it opens. The value is not returned."""
     if _saved(db) is None:
-        return UNUSABLE
+        return retype(db, settings)
     try:
         open_key(db, settings, address)
     except Locked as error:
@@ -290,6 +295,11 @@ def metadata(db: Session, kind: str, key_problem: str | None) -> dict:
             "revision": row["revision"], "problem": key_problem}
 
 
-def recorded(credential: str, action: str) -> dict[str, str]:
-    """The audit fields. They name the choice, the action and the field, never the value."""
+def recorded(credential: str, action: str, had_key: bool = True) -> dict[str, str]:
+    """The audit fields. They name the choice, the action and the field, never the value.
+
+    A first save is recorded as saved, and replaced only when a key was there before.
+    """
+    if action == "replaced" and not had_key:
+        action = "saved"
     return {"credential": credential, "key_action": action, "field": FIELD}
