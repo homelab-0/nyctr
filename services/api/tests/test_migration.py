@@ -609,3 +609,65 @@ def test_a_schema_nine_database_gains_only_the_secrets_table_and_keeps_every_row
         with pytest.raises(IntegrityError):
             db.commit()
     engine.dispose()
+
+
+def _stop_at(engine, fragment):
+    """Make the first statement containing the fragment raise, as a process stopped at that point would."""
+    @event.listens_for(engine, "before_cursor_execute")
+    def stop(_connection, _cursor, statement, _parameters, _context, _many):
+        if fragment in statement:
+            raise KeyboardInterrupt("stopped here")
+
+
+def test_a_new_sqlite_database_stopped_before_its_version_is_written_starts_again(tmp_path):
+    """DDL and the version rows share one transaction, so a stop leaves no tables behind."""
+    url = f"sqlite:///{tmp_path}/first.db"
+    engine = make_engine(url)
+    _stop_at(engine, "INSERT INTO schema_versions")
+    with pytest.raises(KeyboardInterrupt):
+        migrate(engine)
+    engine.dispose()
+    engine = make_engine(url)
+    assert inspect(engine).get_table_names() == []
+    migrate(engine)
+    with session_factory(engine)() as db:
+        assert db.scalars(select(SchemaVersion.version).order_by(SchemaVersion.version)).all() == list(range(1, 11))
+    engine.dispose()
+
+
+def test_a_sqlite_requests_rebuild_stopped_after_the_rename_keeps_every_row_and_can_be_retried(tmp_path):
+    """A stop between the rename and the copy leaves access_requests as it was, at the same version."""
+    url = f"sqlite:///{tmp_path}/rebuild.db"
+    engine = make_engine(url)
+    with engine.begin() as connection:
+        Base.metadata.create_all(connection)
+        connection.execute(SchemaVersion.__table__.insert(), [{"version": number} for number in range(1, 9)])
+    with session_factory(engine)() as db:
+        seed_demo(db)
+        db.commit()
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE statement_quotas"))
+        _drop_device_indexes(connection)
+        connection.execute(text("ALTER TABLE access_requests DROP COLUMN basis"))
+        connection.execute(text("ALTER TABLE access_requests DROP COLUMN device_id"))
+        _restore_schema_eight_uniqueness(connection)
+    with engine.connect() as connection:
+        stored = sorted(map(repr, connection.execute(text("SELECT id, domain FROM access_requests")).all()))
+    assert len(stored) > 0
+    engine.dispose()
+
+    engine = make_engine(url)
+    _stop_at(engine, "INSERT INTO access_requests ")
+    with pytest.raises(KeyboardInterrupt):
+        migrate(engine)
+    engine.dispose()
+    engine = make_engine(url)
+    with engine.connect() as connection:
+        assert "access_requests_schema8" not in inspect(connection).get_table_names()
+        assert sorted(map(repr, connection.execute(text("SELECT id, domain FROM access_requests")).all())) == stored
+        assert connection.execute(select(SchemaVersion.version).order_by(SchemaVersion.version.desc())).scalar() == 8
+    migrate(engine)
+    with engine.connect() as connection:
+        assert sorted(map(repr, connection.execute(text("SELECT id, domain FROM access_requests")).all())) == stored
+        assert connection.execute(select(SchemaVersion.version).order_by(SchemaVersion.version.desc())).scalar() == 10
+    engine.dispose()

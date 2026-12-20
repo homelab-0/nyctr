@@ -283,6 +283,10 @@ def _upgrade_to_9(connection):
     connection.execute(SchemaVersion.__table__.insert().values(version=9))
 
 
+# Statements that start a SQLite transaction. The driver's own mode covers the first four but not DDL.
+_WRITES = {"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP"}
+
+
 def make_engine(database_url: str):
     """Create a pooled database engine with SQLite settings suitable for API tests.
 
@@ -298,8 +302,25 @@ def make_engine(database_url: str):
     if engine.dialect.name == "sqlite":
         @event.listens_for(engine, "connect")
         def foreign_keys(connection, _record):
-            """Enable SQLite referential-integrity checks whenever a connection is opened."""
+            """Enable SQLite referential-integrity checks, and take transaction control from the driver.
+
+            With isolation_level None the driver never begins a transaction itself. The listener
+            below does, so DDL is covered as well as data statements.
+            """
+            connection.isolation_level = None
             connection.execute("PRAGMA foreign_keys=ON")
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def begin(connection, _cursor, statement, _parameters, _context, _many):
+            """Begin before a statement that writes or changes the schema, as the driver does for data.
+
+            Reads stay outside a transaction, so they hold no lock another session's write must wait
+            for. A statement that writes or changes the schema opens one, and everything after it, up
+            to the commit, is in that transaction. Nothing begins when one is already open.
+            """
+            raw = connection.connection.driver_connection
+            if not raw.in_transaction and statement.lstrip().split(None, 1)[0].upper() in _WRITES:
+                raw.execute("BEGIN")
     return engine
 
 
