@@ -25,7 +25,7 @@ LOCKED = "Saved keys are locked. Ask whoever runs Nyctr to restore the key file.
 NO_KEY = "Nyctr has no key to lock saved keys with right now. Restart Nyctr and it will make one."
 NEW_FILE = secret_key.SERVER_NEW
 RENEW_NOTE = "Saved keys are removed, but Nyctr could not make its new key yet. Restart Nyctr and it will make one."
-LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE})
+LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE, secret_key.NOWHERE})
 UNUSABLE = "This saved key can't be used. Type it again."
 SERVER_ROTATE = ("This key comes from the server. Put the new key and the current one in the key file, "
                  "then re-encrypt.")
@@ -218,17 +218,21 @@ def _path_or_locked(db: Session, settings: Settings) -> str:
     if not path:
         raise Locked()
     count, check, opened = _facts(db, path)
-    if _live(settings, count, check, opened, inspect=True).state != "ready":
-        raise Locked(_why_locked(settings, count, path))
+    decision = _live(settings, count, check, opened, inspect=True)
+    if decision.state != "ready":
+        raise Locked(_why_locked(settings, count, path, decision))
     return path
 
 
-def _why_locked(settings: Settings, count: int, path: str) -> str:
+def _why_locked(settings: Settings, count: int, path: str, decision: secret_key.Decision) -> str:
     """The sentence for a key that cannot be used. With nothing saved there is no file to restore."""
     if count:
         return LOCKED
     if settings.secret_key_file:
         return NEW_FILE
+    # A restart makes a key only where startup would. Without a lasting folder it stays unavailable.
+    if decision.message == secret_key.NOWHERE:
+        return secret_key.NOWHERE
     return NO_KEY if secret_key.file_state(path) == "missing" else LOCKED
 
 
@@ -606,7 +610,10 @@ def renew_key(db: Session, settings: Settings) -> bool:
     path = key_path(settings)
     if not path or secret_key.file_state(path) != "missing":
         return False
+    # The same two refusals startup makes before it writes a key.
     if settings.data_dir_mounted and not secret_key.on_separate_mount(settings.data_dir):
+        return False
+    if not secret_key.can_keep(settings.data_dir):
         return False
     try:
         secret_key.make_under_hold(path)

@@ -56,6 +56,8 @@ def test_a_typed_key_is_saved_and_used_right_after_forget(tmp_path, request, eng
         assert body["state"] == "ready" and body["source"] == "generated" and body["count"] == 0
         assert "note" not in body and CANARY not in forgotten.text
         assert key.is_file() and key.read_bytes() != before
+        # The new key opens nothing older, so the backup reminder is shown again.
+        assert body["attention"] == secret_key.MADE
         assert key.stat().st_mode & 0o777 == 0o600 and key.parent.stat().st_mode & 0o777 == 0o700
         assert len(list(key.parent.glob("secrets.key.forgotten-*"))) == 1
         # Typing works without a restart, for each kind of key.
@@ -83,7 +85,7 @@ def test_a_typed_key_is_used_right_after_a_lost_volume_forget(tmp_path, request,
 
 
 def test_nothing_is_made_where_the_key_would_not_last(tmp_path, request, monkeypatch):
-    """A required mount that is missing keeps the old answer: restart, do not write a key to the wrong disk."""
+    """A required mount that is missing writes no key, and the answer says what is needed, not to restart."""
     app, data = _app(tmp_path, request, "sqlite")
     with TestClient(app) as client:
         headers = live_signin(client)
@@ -93,17 +95,18 @@ def test_nothing_is_made_where_the_key_would_not_last(tmp_path, request, monkeyp
         monkeypatch.setattr(secret_key, "_separate_mount", lambda _data_dir: False)
         forgotten = client.post(FORGET, headers=headers, json=WORD)
         assert forgotten.status_code == 200, forgotten.text
-        assert forgotten.json()["state"] == "unavailable"
+        assert forgotten.json()["state"] == "unavailable" and forgotten.json()["message"] == secret_key.NOWHERE
         assert not (data / "keys" / "secrets.key").exists()
         refused = client.post("/api/integrations", headers=headers, json={
             "provider": "nextdns", "name": "After", "config": {"profile_id": "abc125"},
             "secret_ref": "", "credential": "stored", "key_action": "replace", "api_key": CANARY})
         assert refused.status_code == 409
-        assert refused.json()["detail"] == secret_store.NO_KEY and "restore" not in refused.text
+        assert refused.json()["detail"] == secret_key.NOWHERE
+        assert "restore" not in refused.text and "Restart" not in refused.text
         assert CANARY not in refused.text
 
 
-def test_an_operator_file_that_cannot_be_read_asks_for_a_new_file_and_a_restart(tmp_path, request):
+def test_an_operator_file_that_cannot_be_read_asks_for_a_new_file(tmp_path, request):
     """Nyctr never writes a file the operator named, and does not say to restore what was never there."""
     target = tmp_path / "held.key"
     _write(target, [Fernet.generate_key()])
@@ -124,7 +127,7 @@ def test_an_operator_file_that_cannot_be_read_asks_for_a_new_file_and_a_restart(
             "provider": "nextdns", "name": "After", "config": {"profile_id": "abc125"},
             "secret_ref": "", "credential": "stored", "key_action": "replace", "api_key": CANARY})
         assert refused.status_code == 409
-        assert refused.json()["detail"] == "Give Nyctr a new key file, then restart Nyctr."
+        assert refused.json()["detail"] == "Give Nyctr a new key file. It is read the next time a key is used."
         assert "restore" not in refused.text and CANARY not in refused.text
         refused_model = _model(client, headers)
         assert refused_model.status_code in {409, 422} and "restore" not in refused_model.text
@@ -175,3 +178,16 @@ def test_a_key_that_could_not_be_written_leaves_nothing_that_blocks_the_next_sta
         headers = live_signin(again)
         assert again.get("/api/secrets/status", headers=headers).json()["state"] == "ready"
         assert key.is_file()
+
+
+def test_a_data_folder_startup_would_refuse_gets_no_new_key(tmp_path, request, monkeypatch):
+    """Forget makes a key only where startup would keep one (not a link, not group or world writable)."""
+    app, data = _app(tmp_path, request, "sqlite")
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Before").status_code == 201
+        monkeypatch.setattr(secret_key, "_can_keep", lambda _data_dir: False)
+        forgotten = client.post(FORGET, headers=headers, json=WORD)
+        assert forgotten.status_code == 200, forgotten.text
+        assert not (data / "keys" / "secrets.key").exists()
+        assert forgotten.json()["state"] != "ready" and forgotten.json()["attention"] == ""

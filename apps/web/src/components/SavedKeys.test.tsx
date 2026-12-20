@@ -149,7 +149,21 @@ describe('saved keys card', () => {
     expect(screen.queryByText(/Type each one again where/)).toBeNull();
   });
 
-  it("asks for a new key file and a restart when the key file is the operator's and unusable", async () => {
+  it('says what is needed when there is nowhere lasting to keep a key, not to restart', async () => {
+    const nowhere =
+      'Nyctr has nowhere lasting to keep its key. Mount a volume at /var/lib/nyctr, or provide a key file.';
+    await forgetInto({
+      ...generated,
+      state: 'unavailable',
+      count: 0,
+      message: nowhere,
+      owners: { integration: 0, model: 0, notices: 0 },
+    });
+    expect(await screen.findByText(`Every saved key has been removed. ${nowhere}`)).toBeDefined();
+    expect(screen.queryByText(/Restart Nyctr so it can make/)).toBeNull();
+  });
+
+  it("asks for a new key file when the key file is the operator's and unusable", async () => {
     const server: KeyStatus = {
       ...generated,
       source: 'server',
@@ -168,7 +182,7 @@ describe('saved keys card', () => {
     );
     expect(
       await screen.findByText(
-        'Every saved key has been removed. Give Nyctr a new key file, then restart Nyctr.',
+        'Every saved key has been removed. Give Nyctr a new key file. It is read the next time a key is used.',
       ),
     ).toBeDefined();
   });

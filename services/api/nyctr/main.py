@@ -31,6 +31,7 @@ from . import (
     query,
     removal,
     retention,
+    secret_key,
     secret_store,
     statements,
     worker,
@@ -1236,7 +1237,9 @@ def create_app(settings: Settings | None = None):
                     db.commit()
                 if renew:
                     try:
-                        secret_store.renew_key(db, settings)
+                        if secret_store.renew_key(db, settings):
+                            # The new key opens nothing older, so a backup from before Forget is no use.
+                            request.app.state.secret_attention = secret_key.MADE
                     except secret_store.Refused as error:
                         db.rollback()
                         note = str(error)

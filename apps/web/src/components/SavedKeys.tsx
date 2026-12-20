@@ -51,7 +51,10 @@ const DONE: Record<'rotate' | 'reencrypt' | 'forget', string> = {
 function afterForget(status: KeyStatus): string {
   if (status.state === 'ready') return DONE.forget;
   if (status.source === 'server')
-    return 'Every saved key has been removed. Give Nyctr a new key file, then restart Nyctr.';
+    return 'Every saved key has been removed. Give Nyctr a new key file. It is read the next time a key is used.';
+  // Nowhere lasting to keep a key: a restart would not help, so the status says what does.
+  if (status.message.startsWith('Nyctr has nowhere lasting'))
+    return `Every saved key has been removed. ${status.message}`;
   return 'Every saved key has been removed. Restart Nyctr so it can make a new key, then type each one again.';
 }
 

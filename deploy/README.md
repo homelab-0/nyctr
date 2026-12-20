@@ -202,7 +202,7 @@ a restart. If it cannot, the card says to restart Nyctr, which then makes the ke
 required volume that is missing is the exception: put the volume back before the
 restart, because Nyctr makes no key where it would not last.
 Nyctr never makes a key file you named: that file is used again, and if it was
-lost the card says to give Nyctr a new key file and restart.
+lost the card says to give Nyctr a new key file, which is read the next time a key is used.
 
 If the old file can still be read, Nyctr keeps it: it renames it to
 `secrets.key.forgotten-<UTC time>` with mode 0600 in the same directory, so a key

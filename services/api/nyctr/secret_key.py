@@ -21,7 +21,7 @@ TOKEN_LIMIT = 12000
 DEMO = "Saved keys are off in the demo."
 FROM_SERVER = "Key from the server"
 SERVER_UNREADABLE = "The key file the server provides can't be read. Ask whoever runs Nyctr to restore it."
-SERVER_NEW = "Give Nyctr a new key file, then restart Nyctr."
+SERVER_NEW = "Give Nyctr a new key file. It is read the next time a key is used."
 DIFFERENT_KEY = ("These saved keys were locked with a different key. "
                  "Restore the matching key file, or remove the saved keys and type them again.")
 DAMAGED = "Nyctr's key file is damaged. Move it away so Nyctr can make a new one, or restore it from backup."
@@ -649,6 +649,11 @@ def discard_unfinished(path: str | Path) -> bool:
     except OSError:
         return False
     return True
+
+
+def can_keep(data_dir: str) -> bool:
+    """Whether the data directory is one startup would keep a key in (owner, mode, no link)."""
+    return _can_keep(data_dir)
 
 
 def on_separate_mount(data_dir: str) -> bool:
