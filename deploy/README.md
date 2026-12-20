@@ -129,6 +129,29 @@ make a new key or re-encrypt until both have finished. Rotating the key replaces
 the old one, so after any rotation take a new key backup straight away. A
 database backup made before the rotation needs the old key.
 
+To restore into a new Nyctr, in this order (`nyctr` is the project name, and the
+data volume is `nyctr_nyctr-data` here; check yours with `docker volume ls`):
+
+```sh
+# 1. Restore the database first.
+pg_restore --clean --if-exists -d "$DATABASE_URL" nyctr.dump
+
+# 2. Put the key file into the new data volume before the first start.
+#    The folder is 0700 and the file is 0600, both owned by 10001.
+docker volume create nyctr_nyctr-data
+docker run --rm --user 0 -v nyctr_nyctr-data:/data -v "$PWD":/backup:ro \
+  --entrypoint sh nyctr:dev -c '
+    mkdir -p /data/keys && cp /backup/secrets.key /data/keys/secrets.key &&
+    chown -R 10001:10001 /data/keys && chmod 0700 /data/keys && chmod 0600 /data/keys/secrets.key'
+
+# 3. Then start Nyctr.
+docker compose up -d
+```
+
+If the order is reversed and Nyctr starts before the key file is there, it starts
+locked, because it never makes a key over saved ones. Put the file in as above and
+restart Nyctr.
+
 **If the key is lost, every typed key is gone for good.** Nyctr keeps running.
 Sources, the model and notices that used a typed key then need it typed again,
 after an administrator chooses **Forget saved keys** (below). Server secrets are

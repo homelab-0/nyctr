@@ -21,7 +21,9 @@ from nyctr.source_credential import (
     NEED_KEY,
     NEED_NAME,
     NEED_REMOVE,
+    EMPTY_KEY,
     NOT_A_KEY,
+    SPACED_KEY,
     UNREADABLE,
 )
 
@@ -311,7 +313,7 @@ def test_a_reference_or_a_padded_value_is_refused_without_being_trimmed(tmp_path
         shaped = _create(client, headers, api_key="NYCTR_CONNECTOR_SECRET_OFFICE")
         assert shaped.status_code == 422 and shaped.json()["detail"] == LOOKS_LIKE
         padded = _create(client, headers, api_key=f" {KEY}")
-        assert padded.status_code == 422 and padded.json()["detail"] == NOT_A_KEY
+        assert padded.status_code == 422 and padded.json()["detail"] == SPACED_KEY
         assert KEY not in padded.text and _secrets(app) == []
         duplicate = client.post("/api/integrations", headers=headers, content=(
             b'{"provider":"nextdns","name":"Office DNS","name":"Other","config":{"profile_id":"abc123"},'
@@ -792,7 +794,7 @@ def test_a_padded_provider_and_secret_name_are_accepted_and_a_padded_key_is_not(
         saved = created.json()
         assert saved["provider"] == "nextdns" and saved["secret_ref"] == REFERENCE
         padded = _create(client, headers, name="Second DNS", config={"profile_id": "abc124"}, api_key=f" {KEY}")
-        assert padded.status_code == 422 and padded.json()["detail"] == NOT_A_KEY
+        assert padded.status_code == 422 and padded.json()["detail"] == SPACED_KEY
         blank = _create(client, headers, name="Third DNS", config={"profile_id": "abc125"}, secret_ref="   ")
         assert blank.status_code == 422 and blank.json()["detail"] == NEED_NAME
         assert KEY not in padded.text and _secrets(app) == []
@@ -936,3 +938,21 @@ def test_a_lease_taken_over_before_the_check_is_left_in_place(tmp_path, request,
         assert used == [] and snapshot is None and error == "replaced"
         assert holder == "intruder" and started.year == 2001 and status == "syncing"
         assert KEY not in used
+
+
+def test_an_empty_key_and_a_key_with_a_space_are_refused_in_their_own_words():
+    """Each refusal says what is wrong, and never repeats the value."""
+    from fastapi import HTTPException
+
+    from nyctr import model_credential, source_credential
+
+    for module in (source_credential, model_credential):
+        for value, expected in (("", module.EMPTY_KEY), ("two words", module.SPACED_KEY),
+                                ("tab\there", module.SPACED_KEY), ("\u00e9clair", module.NOT_A_KEY),
+                                (7, module.NOT_A_KEY)):
+            with pytest.raises(HTTPException) as refused:
+                module._typed_key(value)
+            assert refused.value.status_code == 422 and refused.value.detail == expected
+            assert "two words" not in refused.value.detail
+    assert source_credential.EMPTY_KEY == "Not saved. Type the key."
+    assert source_credential.SPACED_KEY == "Not saved. A key has no spaces in it."

@@ -21,6 +21,8 @@ from .models import utc
 from .secret_store import CONFLICT, LOCKED, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put
 
 NOT_A_KEY = "Not saved. That value is not a key that can be saved."
+EMPTY_KEY = "Not saved. Type the key."
+SPACED_KEY = "Not saved. A key has no spaces in it."
 LOOKS_LIKE = "Not saved. That value looks like the name of a server secret. Paste the key itself."
 KEY_WITH_KEEP = "Not saved. A key is only accepted when replacing the saved one."
 NEED_KEY = "Not saved. Type the key to replace the saved one."
@@ -123,10 +125,12 @@ def _typed_key(value) -> str:
     """Accept one visible key. Do not trim it, and do not repeat it in the refusal."""
     if not isinstance(value, str) or value == "[stored]" or _MASK.fullmatch(value):
         raise HTTPException(422, NOT_A_KEY)
+    if value == "":
+        raise HTTPException(422, EMPTY_KEY)
     if _REFERENCE.fullmatch(value):
         raise HTTPException(422, LOOKS_LIKE)
     if VISIBLE.fullmatch(value) is None:
-        raise HTTPException(422, NOT_A_KEY)
+        raise HTTPException(422, SPACED_KEY if re.search(r"\s", value) else NOT_A_KEY)
     return value
 
 
