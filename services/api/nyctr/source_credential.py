@@ -325,8 +325,8 @@ def view(db: Session, integration) -> dict:
         try:
             open(db, settings, owner_kind=OWNER, owner_id=integration.id, field=FIELD,
                  binding=binding_for(integration.provider, integration.config))
-        except Locked:
-            problem = LOCKED
+        except Locked as error:
+            problem = str(error)
         except Unusable:
             problem = UNUSABLE
     return {"source": "stored", "saved": True, "saved_at": utc(row["updated_at"]), "saved_by": row["updated_by"],

@@ -22,6 +22,10 @@ CHECK_PLAIN = b"nyctr-key-check/1"
 PURPOSE = "nyctr-secret/1"
 CONFLICT = "Someone else saved this first. Reload and try again."
 LOCKED = "Saved keys are locked. Ask whoever runs Nyctr to restore the key file."
+NO_KEY = "Nyctr has no key to lock saved keys with right now. Restart Nyctr and it will make one."
+NEW_FILE = secret_key.SERVER_NEW
+RENEW_NOTE = "Saved keys are removed, but Nyctr could not make its new key yet. Restart Nyctr and it will make one."
+LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE})
 UNUSABLE = "This saved key can't be used. Type it again."
 SERVER_ROTATE = ("This key comes from the server. Put the new key and the current one in the key file, "
                  "then re-encrypt.")
@@ -46,8 +50,8 @@ PLAIN_KEYS = ("binding", "field", "owner_id", "owner_kind", "purpose", "v", "val
 
 
 class Locked(Exception):
-    def __init__(self):
-        super().__init__(LOCKED)
+    def __init__(self, message: str = LOCKED):
+        super().__init__(message if message in LOCKED_TEXTS else LOCKED)
 
 
 class Unusable(Exception):
@@ -215,8 +219,17 @@ def _path_or_locked(db: Session, settings: Settings) -> str:
         raise Locked()
     count, check, opened = _facts(db, path)
     if _live(settings, count, check, opened, inspect=True).state != "ready":
-        raise Locked()
+        raise Locked(_why_locked(settings, count, path))
     return path
+
+
+def _why_locked(settings: Settings, count: int, path: str) -> str:
+    """The sentence for a key that cannot be used. With nothing saved there is no file to restore."""
+    if count:
+        return LOCKED
+    if settings.secret_key_file:
+        return NEW_FILE
+    return NO_KEY if secret_key.file_state(path) == "missing" else LOCKED
 
 
 def _release_save(session: Session, transaction) -> None:
@@ -579,6 +592,36 @@ def _forget_rows(db: Session, settings: Settings, actor: str, absent: bool = Fal
             flag.updated_at = utcnow()
     # A generated key file that was already gone is recorded, the way a set-aside file is.
     return _record(db, actor, "secrets.forgotten", **counts, **({"file": "none to set aside"} if absent else {}))
+
+
+def renew_key(db: Session, settings: Settings) -> bool:
+    """Make the generated key again once Forget has set the old one aside, under Forget's own hold.
+
+    An operator file is never written. A missing file is made with startup's folder and file checks,
+    only on a lasting mount when one is required, and the check token is sealed under it. True means
+    a key was made.
+    """
+    if settings.mode == "demo" or settings.secret_key_file or not settings.data_dir:
+        return False
+    path = key_path(settings)
+    if not path or secret_key.file_state(path) != "missing":
+        return False
+    if settings.data_dir_mounted and not secret_key.on_separate_mount(settings.data_dir):
+        return False
+    try:
+        secret_key.make_under_hold(path)
+        token = secret_key.seal(CHECK_PLAIN, path).decode()
+    except secret_key.KeyUnavailable:
+        raise Refused(RENEW_NOTE) from None
+    current = db.get(Setting, CHECK_KEY)
+    if current is None:
+        db.add(Setting(key=CHECK_KEY, value={"token": token}, updated_by="nyctr"))
+    else:
+        current.value = {"token": token}
+        current.updated_by = "nyctr"
+        current.updated_at = utcnow()
+    db.commit()
+    return True
 
 
 def retire_generated(settings: Settings) -> bool:

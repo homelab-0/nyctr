@@ -87,7 +87,7 @@ cannot be read stops collecting.
 | No lasting directory, or not a volume of its own | Typing keys is unavailable; server secrets still work |
 
 The key file is read again on each use, so restoring a missing file works at the
-next use without a restart. A key is only ever made at start.
+next use without a restart. A key is made at start, and again right after Forget.
 
 ### Making your own key file
 
@@ -197,8 +197,11 @@ the locked sentence until you do.
 Choose **Forget saved keys** on the card and type the word `forget`. It removes
 every saved key and its check in one step, and is recorded in the activity record
 without any key. Affected sources, the model and notices then ask for their key
-to be typed again, and on the next start Nyctr makes a new key. With a key file
-you provide, that file is used again instead; give a new one if it was lost.
+to be typed again. Nyctr makes its new key straight away, so typing works without
+a restart. If it cannot (for example the data directory is not on its own volume
+when one is required), the card says to restart Nyctr, which then makes the key.
+Nyctr never makes a key file you named: that file is used again, and if it was
+lost the card says to give Nyctr a new key file and restart.
 
 If the old file can still be read, Nyctr keeps it: it renames it to
 `secrets.key.forgotten-<UTC time>` with mode 0600 in the same directory, so a key

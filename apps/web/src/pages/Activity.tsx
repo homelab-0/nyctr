@@ -42,6 +42,9 @@ const WORDS: Record<string, string> = {
   'model.changed': 'Changed the model connection',
   'model.tested': 'Tested the model',
   'notices.changed': 'Changed where notices are sent',
+  'secrets.forgotten': 'Removed every saved key',
+  'secrets.reencrypted': 'Re-encrypted every saved key with the new key',
+  'secrets.key_created': 'Made a new key for saved keys',
   'notices.tested': 'Sent a test notice',
   'suggestion.dismissed': 'Dismissed a suggestion',
   'graph.queried': 'Ran a graph query',
@@ -62,6 +65,18 @@ const ABOUT_A_SOURCE: Record<string, (name: string) => string> = {
   'inventory.dropped': (name) => `Dropped what has left ${name}`,
   'integration.updated': (name) => `Edited the source ${name}`,
   'integration.retries_stopped': (name) => `Stopped retrying ${name} and showed it as failed`,
+};
+
+/** What was done to a saved key when a row also changed settings. A kept key says nothing. */
+const KEY_DONE: Record<string, string> = {
+  replaced: 'a key was replaced',
+  removed: 'a key was removed',
+};
+
+/** What happened to the key file when saved keys were forgotten. The record keeps a code, never a path. */
+const FILE_DONE: Record<string, string> = {
+  'set aside': 'the old key file was set aside',
+  'none to set aside': 'there was no key file to set aside',
 };
 
 /** What a test of the model found. Nothing the endpoint said is in the record. */
@@ -252,7 +267,19 @@ function summary(event: AuditEvent, people: Map<string, string>) {
   if (Array.isArray(d.gaps) && d.gaps.length)
     parts.push(`${counted(d.gaps.length, 'thing')} it could not read`);
   // Which settings changed stays in the record: their names there are not the form's labels.
-  if (Array.isArray(d.fields)) parts.push(`${counted(d.fields.length, 'field')} changed`);
+  // A save that only replaced a key changed no field, so it says the key instead of "0 fields".
+  if (Array.isArray(d.fields) && d.fields.length)
+    parts.push(`${counted(d.fields.length, 'field')} changed`);
+  const keyDone = typeof d.key_action === 'string' ? KEY_DONE[d.key_action] : undefined;
+  if (keyDone) parts.push(keyDone);
+  if (event.action === 'secrets.forgotten') {
+    const removed = ['integration', 'model', 'notices'].reduce(
+      (total, kind) => total + (typeof d[kind] === 'number' ? (d[kind] as number) : 0),
+      0,
+    );
+    parts.push(counted(removed, 'saved key') + ' removed');
+    if (typeof d.file === 'string' && FILE_DONE[d.file]) parts.push(FILE_DONE[d.file]);
+  }
   const next = d.new as { enabled?: unknown; interval_seconds?: unknown } | undefined;
   if (next && typeof next.enabled === 'boolean')
     parts.push(

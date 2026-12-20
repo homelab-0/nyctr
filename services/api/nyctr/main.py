@@ -902,7 +902,7 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(409, "A collection is already running")
         if error == "replaced":
             raise HTTPException(409, "The source was changed while it was being read, so nothing was stored")
-        if error in {secret_store.LOCKED, secret_store.UNUSABLE}:
+        if error in secret_store.LOCKED_TEXTS or error == secret_store.UNUSABLE:
             raise HTTPException(409, error)
         if error:
             raise HTTPException(502, error)
@@ -1207,7 +1207,8 @@ def create_app(settings: Settings | None = None):
     def secrets_status(request: Request, _user=Depends(admin), db: Session = Depends(get_db)):
         return secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
 
-    def _change_secrets(request: Request, db: Session, actor: str, action, *, finish=False, retire=False):
+    def _change_secrets(request: Request, db: Session, actor: str, action, *, finish=False, retire=False,
+                        renew=False):
         """Run one saved-key change and commit it. The file step follows that commit.
 
         Once the rows are committed, a file step that fails does not say nothing was saved.
@@ -1233,9 +1234,18 @@ def create_app(settings: Settings | None = None):
                 if set_aside:
                     secret_store.note_key_set_aside(db, produced)
                     db.commit()
+                if renew:
+                    try:
+                        secret_store.renew_key(db, settings)
+                    except secret_store.Refused as error:
+                        db.rollback()
+                        note = str(error)
             report = secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
             if note:
                 report["note"] = note
+            # Forget left nothing saved, so an unreadable key file the operator named has nothing to restore.
+            if renew and report["state"] == "locked" and report["source"] == "server" and not report["count"]:
+                report["message"] = secret_store.NEW_FILE
             return report
         finally:
             secret_store.end_rotation()
@@ -1267,7 +1277,7 @@ def create_app(settings: Settings | None = None):
                     secret_store.read_forget(raw)
                     return secret_store.forget(db, settings, who)
 
-                return _change_secrets(request, db, actor, action, retire=True)
+                return _change_secrets(request, db, actor, action, retire=True, renew=True)
 
         return await off_loop(work)
 

@@ -44,6 +44,17 @@ const DONE: Record<'rotate' | 'reencrypt' | 'forget', string> = {
   forget: 'Every saved key has been removed. Type each one again where it is used.',
 };
 
+/**
+ * Typing works again at once when Nyctr has a key. For a key file the operator named, Nyctr
+ * cannot make one, so the person is told what to do instead of being asked to type into a lock.
+ */
+function afterForget(status: KeyStatus): string {
+  if (status.state === 'ready') return DONE.forget;
+  if (status.source === 'server')
+    return 'Every saved key has been removed. Give Nyctr a new key file, then restart Nyctr.';
+  return 'Every saved key has been removed. Restart Nyctr so it can make a new key, then type each one again.';
+}
+
 function tally(status: KeyStatus): string {
   if (!status.count) return 'No saved keys yet.';
   const head = status.count === 1 ? '1 saved key' : `${status.count} saved keys`;
@@ -124,7 +135,7 @@ export function SavedKeys() {
         setWord('');
         savedKeysForgotten();
       }
-      setNote(next.note || DONE[kind]);
+      setNote(next.note || (kind === 'forget' ? afterForget(next) : DONE[kind]));
     } catch (caught) {
       // Keep the count on screen. The read that follows says whether it is still true.
       if (kind === 'forget') setWord('');

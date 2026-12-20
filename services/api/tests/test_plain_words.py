@@ -93,6 +93,8 @@ def test_every_audit_action_the_server_writes_has_a_sentence_on_the_activity_pag
     source = "\n".join(path.read_text() for path in sorted(API.rglob("*.py")))
     calls = re.findall(r"\baudit\(\s*db,[^,]+,\s*([^,)]+)", source)
     written = {call.strip('"') for call in calls if re.fullmatch(r'"[a-z_.]+"', call)}
+    # Saved-key changes stage their rows through `_record`, so those are walked as well.
+    written |= set(re.findall(r'\b_record\(\s*db,[^,]+,\s*"([a-z_.]+)"', source))
     built = sorted(call for call in calls if not re.fullmatch(r'"[a-z_.]+"', call) and call != "action: str")
     # The two names built at run time, spelled out here; a third fails until it is added.
     assert built == ['"access." + body.decision', 'f"guest.{action}"', 'f"guest.{action}"']

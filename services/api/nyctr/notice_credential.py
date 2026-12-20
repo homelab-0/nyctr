@@ -229,8 +229,8 @@ def metadata(db: Session, *, credential: str, secret_ref: str) -> dict:
     if settings is not None:
         try:
             open(db, settings, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD, binding=BINDING)
-        except Locked:
-            problem = LOCKED
+        except Locked as error:
+            problem = str(error)
         except Unusable:
             problem = UNUSABLE
     return {"source": "stored", "saved": True, "saved_at": utc(row["updated_at"]),
@@ -251,7 +251,8 @@ def _named(db: Session, actor: str | None) -> str | None:
     if person is None:
         return "an administrator"
     name = person.name.strip() if isinstance(person.name, str) else ""
-    return name or "an administrator"
+    # An identity provider that sends no name leaves the email in its place. It is not shown.
+    return "an administrator" if not name or "@" in name else name
 
 
 def refuse_locked_move(db: Session, previous: str, target: str, *, replacing: bool = False) -> None:
@@ -265,8 +266,8 @@ def refuse_locked_move(db: Session, previous: str, target: str, *, replacing: bo
         return
     try:
         value(db)
-    except Locked:
-        raise HTTPException(409, LOCKED) from None
+    except Locked as error:
+        raise HTTPException(409, str(error)) from None
     except Unusable:
         if replacing:
             return

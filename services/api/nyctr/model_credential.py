@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from .models import utc
-from .secret_store import CONFLICT, LOCKED, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put
+from .secret_store import CONFLICT, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put
 
 NOT_A_KEY = "Not saved. That value is not a key that can be saved."
 EMPTY_KEY = "Not saved. Type the key."
@@ -270,8 +270,8 @@ def key_status(db: Session, settings, address: str) -> str | None:
         return UNUSABLE
     try:
         open_key(db, settings, address)
-    except Locked:
-        return LOCKED
+    except Locked as error:
+        return str(error)
     except Unusable:
         return UNUSABLE
     return None

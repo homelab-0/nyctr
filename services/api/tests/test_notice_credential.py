@@ -457,6 +457,25 @@ def test_saved_by_an_unnamed_account_is_an_administrator(tmp_path, request, kind
 
 
 @BOTH
+def test_saved_by_an_account_named_by_its_email_is_an_administrator(tmp_path, request, kind):
+    """An identity provider that sends no name leaves the email as the display name. The card never shows it."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        with app.state.session_factory() as db:
+            admin = db.scalar(select(User))
+            admin.email = admin.name = "pat.example@sso.example.test"
+            db.commit()
+        response = client.get("/api/notices", headers=headers)
+        assert response.json()["credential"]["saved_by"] == "an administrator"
+        assert "sso.example.test" not in response.text
+        # A name that only holds an @ is treated the same way.
+        with app.state.session_factory() as db:
+            db.scalar(select(User)).name = "Pat @ Example"
+            db.commit()
+        assert client.get("/api/notices", headers=headers).json()["credential"]["saved_by"] == "an administrator"
+
+
+@BOTH
 def test_a_keep_refuses_an_address_that_contains_the_saved_key(tmp_path, request, kind):
     """Keeping the address, or the old card saving it, does not store the key in the path."""
     with _desk(tmp_path, request, kind, []) as (_server, origin, _app_unused, client, headers):

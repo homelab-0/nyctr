@@ -409,4 +409,42 @@ describe('the Notices card in Setup', () => {
     expect(screen.getByText(/by an administrator/)).toBeDefined();
     expect(document.body.textContent).not.toContain('8a6e0f8e-1111-4222-8333-944455556666');
   });
+
+  it('never shows an email as who saved the key', async () => {
+    mockApi({
+      'GET /notices': () => ({
+        ...savedKey,
+        credential: { ...savedKey.credential, saved_by: 'sam@example.test' },
+      }),
+    });
+    render(<NoticesPanel />);
+    await screen.findByText('Key saved');
+    expect(screen.getByText(/by an administrator/)).toBeDefined();
+    expect(document.body.textContent).not.toContain('sam@example.test');
+  });
+
+  it('says the key is saved but not usable when saved keys are locked, like the Model and Source chips', async () => {
+    const reason = 'Saved keys are locked. Ask whoever runs Nyctr to restore the key file.';
+    mockApi({
+      'GET /notices': () => ({
+        ...savedKey,
+        problem: reason,
+        credential: { ...savedKey.credential, problem: reason },
+      }),
+    });
+    render(<NoticesPanel />);
+    const label = await screen.findByText('Key saved, but not usable');
+    expect(screen.queryByText('Key saved')).toBeNull();
+    const chip = label.closest('.key-chip')!;
+    expect(chip.classList.contains('problem')).toBe(true);
+    expect(chip.querySelector('svg')).not.toBeNull();
+  });
+
+  it('shows the green check chip when the key is usable', async () => {
+    mockApi({ 'GET /notices': () => savedKey });
+    render(<NoticesPanel />);
+    const chip = (await screen.findByText('Key saved')).closest('.key-chip')!;
+    expect(chip.classList.contains('problem')).toBe(false);
+    expect(chip.querySelector('svg')).not.toBeNull();
+  });
 });

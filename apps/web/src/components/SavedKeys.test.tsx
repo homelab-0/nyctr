@@ -85,11 +85,10 @@ describe('saved keys card', () => {
   });
 
   it('forgets only after the word forget, and does not show what was typed anywhere else', async () => {
+    // Nyctr makes its new key as part of Forget, so the status that comes back is already unlocked.
     const gone: KeyStatus = {
       ...generated,
-      state: 'unavailable',
       count: 0,
-      message: 'Saved keys are not available until Nyctr starts again.',
       owners: { integration: 0, model: 0, notices: 0 },
     };
     const calls = renderCard(generated, { 'POST /secrets/forget': gone });
@@ -116,10 +115,60 @@ describe('saved keys card', () => {
       ),
     ).toBeDefined();
     expect(screen.getByText('No saved keys yet.')).toBeDefined();
-    expect(screen.queryByText(generated.location)).toBeNull();
+    expect(screen.getByText(generated.location)).toBeDefined();
     expect(calls.filter((call) => call.method === 'POST')).toEqual([
       { method: 'POST', path: '/secrets/forget', body: { confirm: 'forget' } },
     ]);
+  });
+
+  async function forgetInto(status: KeyStatus, from: KeyStatus = generated) {
+    renderCard(from, { 'POST /secrets/forget': status });
+    const user = userEvent.setup();
+    await user.type(
+      await screen.findByRole('textbox', { name: /^Type forget to remove every saved key/ }),
+      'forget',
+    );
+    await user.click(screen.getByRole('button', { name: 'Forget saved keys' }));
+  }
+
+  it('says to restart when Nyctr could not make its new key, and never to type into a lock', async () => {
+    await forgetInto({
+      ...generated,
+      state: 'unavailable',
+      count: 0,
+      message: 'Saved keys are not available until Nyctr starts again.',
+      owners: { integration: 0, model: 0, notices: 0 },
+    });
+    expect(
+      await screen.findByText(
+        'Every saved key has been removed. Restart Nyctr so it can make a new key, then type each one again.',
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText(/Type each one again where/)).toBeNull();
+  });
+
+  it("asks for a new key file and a restart when the key file is the operator's and unusable", async () => {
+    const server: KeyStatus = {
+      ...generated,
+      source: 'server',
+      location: '/run/secrets/nyctr.key',
+    };
+    await forgetInto(
+      {
+        ...server,
+        state: 'locked',
+        count: 0,
+        message:
+          "The key file the server provides can't be read. Ask whoever runs Nyctr to restore it.",
+        owners: { integration: 0, model: 0, notices: 0 },
+      },
+      server,
+    );
+    expect(
+      await screen.findByText(
+        'Every saved key has been removed. Give Nyctr a new key file, then restart Nyctr.',
+      ),
+    ).toBeDefined();
   });
 
   it('offers no action in the demo, and still offers forget when the key is locked', async () => {

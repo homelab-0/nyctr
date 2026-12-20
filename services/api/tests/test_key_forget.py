@@ -133,7 +133,7 @@ def test_a_typed_save_keeps_the_key_until_that_save_commits(tmp_path, request, e
 
 
 @pytest.mark.parametrize("engine_kind", ENGINES)
-def test_forget_asks_for_every_typed_key_again_and_the_next_start_makes_one(tmp_path, request, engine_kind):
+def test_forget_asks_for_every_typed_key_again_and_makes_the_new_key_at_once(tmp_path, request, engine_kind):
     """The word forget removes every saved key in one commit. A damaged file is a different test."""
     app, data = _app(tmp_path, request, engine_kind)
     with TestClient(app) as client:
@@ -165,14 +165,16 @@ def test_forget_asks_for_every_typed_key_again_and_the_next_start_makes_one(tmp_
         assert len(_rows(app)[0]) == 3
         key = data / "keys" / "secrets.key"
         assert key.is_file()
+        held = key.read_bytes()
         forgotten = client.post(FORGET, headers=headers, json=WORD)
         assert forgotten.status_code == 200, forgotten.text
         assert CANARY not in forgotten.text
         body = forgotten.json()
-        assert body["state"] == "unavailable" and body["message"] == secret_key.PENDING
+        assert body["state"] == "ready" and body["source"] == "generated"
         assert body["count"] == 0 and body["owners"] == {"integration": 0, "model": 0, "notices": 0}
         aside = list(key.parent.glob("secrets.key.forgotten-*"))
-        assert not key.exists() and len(aside) == 1 and aside[0].stat().st_mode & 0o777 == 0o600
+        assert key.is_file() and key.read_bytes() != held
+        assert len(aside) == 1 and aside[0].stat().st_mode & 0o777 == 0o600 and aside[0].read_bytes() == held
         listed = {row["name"]: row["credential"] for row in client.get("/api/integrations", headers=headers).json()}
         assert listed["Office DNS"]["source"] == "stored" and listed["Office DNS"]["saved"] is False
         assert listed["Office DNS"]["problem"] == secret_store.UNUSABLE
@@ -186,8 +188,8 @@ def test_forget_asks_for_every_typed_key_again_and_the_next_start_makes_one(tmp_
         assert CANARY not in sync.text
         with app.state.session_factory() as db:
             assert db.scalar(select(func.count()).select_from(Secret)) == 0
-            assert db.get(Setting, secret_store.CHECK_KEY) is None
             assert db.get(Setting, secret_store.FORGOTTEN).value == {"notices": True}
+            assert secret_store._facts(db, secret_store.key_path(app.state.settings))[1] == "matches"
         record = _audit(app, "secrets.forgotten")
         assert record == {"actor": _user(app), "details": {
             "integration": 1, "model": 1, "notices": 1, "file": "set aside"}}
@@ -200,7 +202,7 @@ def test_forget_asks_for_every_typed_key_again_and_the_next_start_makes_one(tmp_
     with TestClient(restarted) as again:
         headers = live_signin(again)
         status = again.get("/api/secrets/status", headers=headers).json()
-        assert status["state"] == "ready" and status["attention"] == secret_key.MADE and status["count"] == 0
+        assert status["state"] == "ready" and status["attention"] == "" and status["count"] == 0
         saved = _source(again, headers, "Office DNS")
         assert saved.status_code == 201 and CANARY not in saved.text
         with restarted.state.session_factory() as db:
@@ -390,8 +392,8 @@ def test_forget_makes_the_keys_folder_again_when_the_key_volume_was_lost(tmp_pat
         assert forgotten.json()["count"] == 0
         keys = data / "keys"
         assert keys.is_dir() and not keys.is_symlink() and keys.stat().st_mode & 0o777 == 0o700
-        assert list(keys.iterdir()) == []
-        assert _rows(app) == ([], None)
+        assert [item.name for item in keys.iterdir()] == ["secrets.key"]
+        assert _rows(app)[0] == []
         assert _audit(app, "secrets.forgotten")["details"] == {
             "integration": 1, "model": 0, "notices": 0, "file": "none to set aside"}
 
