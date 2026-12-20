@@ -349,18 +349,26 @@ def test_a_permission_walk_over_a_restored_volume_locks_the_key_until_it_is_set_
         as_root(rig, restored, f"rm -rf /v/data /v/keys && chown {os.getuid()}:{os.getgid()} /v && chmod 0755 /v", check=False)
 
 
-def test_forget_after_losing_the_key_volume_needs_the_keys_folder(rig):
-    """The deploy README says how to recover when the key volume was replaced with an empty one."""
+def test_forget_after_losing_the_key_volume_makes_the_keys_folder(rig):
+    """The deploy README says Forget makes the missing keys folder itself for the key Nyctr generates."""
     first = rig.start(rig.keys).wait()
     first.keys()
     assert first.model(api_key=TYPED)[0] == 200
     docker("rm", "-f", first.name)
     empty = rig.volume("empty")
-    locked = rig.start(empty).wait().sign_in()
-    assert locked.call("/api/secrets/forget", {"confirm": "forget"})[0] == 409
-    docker("rm", "-f", locked.name)
-    docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{empty}:/v", rig.image, "-c",
-           "mkdir /v/keys && chown 10001:10001 /v/keys && chmod 0700 /v/keys")
+    lost = rig.start(empty).wait().sign_in()
+    # Nyctr made a key on this start. Take the folder away, as a replaced volume would leave it.
+    as_root(rig, empty, "rm -rf /v/keys")
+    status, body = lost.call("/api/secrets/forget", {"confirm": "forget"})
+    assert status == 200, body
+    assert body["count"] == 0
+    docker("rm", "-f", lost.name)
+    found = docker("run", "--rm", "-u", "0", "--entrypoint", "sh", "-v", f"{empty}:/v", rig.image, "-c",
+                   "stat -c '%F %a %u' /v/keys")
+    assert found == "directory 700 10001"
     again = rig.start(empty).wait().sign_in()
-    assert again.call("/api/secrets/forget", {"confirm": "forget"})[0] == 200
-    assert again.keys()["count"] == 0
+    status = again.keys()
+    assert (status["state"], status["count"]) == ("ready", 0)
+    assert again.model(api_key=TYPED)[0] == 200
+    record = [row for row in again.call("/api/audit")[1] if row["action"] == "secrets.forgotten"][0]
+    assert record["details"]["file"] == "none to set aside" and TYPED not in json.dumps(record)

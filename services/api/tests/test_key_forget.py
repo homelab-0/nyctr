@@ -397,9 +397,13 @@ def test_forget_makes_the_keys_folder_again_when_the_key_volume_was_lost(tmp_pat
 
 
 @pytest.mark.parametrize("engine_kind", ENGINES)
-@pytest.mark.parametrize("stand_in", ["symlink", "file"])
+@pytest.mark.parametrize("stand_in", ["dangling-link", "link-to-folder", "file"])
 def test_forget_still_refuses_a_keys_path_that_is_not_a_folder(tmp_path, request, engine_kind, stand_in):
-    """A symlink or a file where the folder belongs is refused. Nothing is made or removed."""
+    """A link or a file where the folder belongs is refused. Nothing is made, followed or removed.
+
+    The link to a real folder is the one that catches a missing O_NOFOLLOW: the refusal would
+    otherwise pass through the link and clear the saved keys.
+    """
     app, data = _app(tmp_path, request, engine_kind)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -408,19 +412,58 @@ def test_forget_still_refuses_a_keys_path_that_is_not_a_folder(tmp_path, request
         assert _source(client, headers, "Office DNS").status_code == 201
         shutil.rmtree(data / "keys")
         keys = data / "keys"
-        if stand_in == "symlink":
-            keys.symlink_to(tmp_path / "gone")
-        else:
+        if stand_in == "file":
             keys.write_bytes(b"not a folder")
+        else:
+            keys.symlink_to(elsewhere if stand_in == "link-to-folder" else tmp_path / "gone")
         refused = client.post(FORGET, headers=headers, json=WORD)
+        # A file where the folder belongs reads as a damaged key file. A link is the locked sentence.
         assert refused.status_code == 409 and CANARY not in refused.text
-        assert keys.is_symlink() == (stand_in == "symlink")
-        assert keys.is_file() == (stand_in == "file")
+        assert refused.json()["detail"] == (secret_key.DAMAGED if stand_in == "file" else secret_store.LOCKED)
+        assert keys.is_symlink() == (stand_in != "file") and keys.is_file() == (stand_in == "file")
         if stand_in == "file":
             assert keys.read_bytes() == b"not a folder"
         assert not (tmp_path / "gone").exists() and list(elsewhere.iterdir()) == []
         assert len(_rows(app)[0]) == 1
         assert _audit(app, "secrets.forgotten") is None
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_link_planted_around_the_folder_being_made_is_refused(tmp_path, request, engine_kind, when, monkeypatch):
+    """A link that appears just before the folder is made, or just after, is not followed.
+
+    Before: mkdir finds a link and the refusal follows. A path that follows links would make
+    the folder in the target. After: the folder is replaced with a link before it is reopened,
+    and only O_NOFOLLOW on that reopen refuses it.
+    """
+    app, data = _app(tmp_path, request, engine_kind)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real = secret_key._mkdir_private
+
+    def plant(parent_fd, name):
+        if when == "before":
+            (data / name).symlink_to(elsewhere)
+        real(parent_fd, name)
+        if when == "after":
+            (data / name).rmdir()
+            (data / name).symlink_to(elsewhere)
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        shutil.rmtree(data / "keys")
+        monkeypatch.setattr(secret_key, "_mkdir_private", plant)
+        refused = client.post(FORGET, headers=headers, json=WORD)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.LOCKED
+        assert (data / "keys").is_symlink() and list(elsewhere.iterdir()) == []
+        assert len(_rows(app)[0]) == 1
+        assert _audit(app, "secrets.forgotten") is None
+        monkeypatch.setattr(secret_key, "_mkdir_private", real)
+        (data / "keys").unlink()
+        # The hold was given back, so Forget can run once the link is gone.
+        assert client.post(FORGET, headers=headers, json=WORD).status_code == 200
 
 
 @pytest.mark.parametrize("engine_kind", ENGINES)
