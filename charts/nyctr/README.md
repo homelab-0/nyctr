@@ -357,8 +357,11 @@ open again.
 
 A key Secret that is missing, or lacks the named entry, does not stop the pod:
 the console starts and shows the saved keys as locked, with the sentence for a
-key file the server provides that can't be read. Add the Secret and the next use
-picks it up.
+key file the server provides that can't be read, and to restore it. With nothing
+saved after a Forget, the console says "Give Nyctr a new key file. It is read the
+next time a key is used." instead. If Nyctr still holds a check for the old file,
+it says to restore that file, or to use Forget saved keys before giving a new
+one. Add the Secret and the next use picks it up.
 
 With neither set, typing keys stays unavailable, and the console says Nyctr has
 nowhere lasting to keep its key. Keys that name a server secret keep working. The

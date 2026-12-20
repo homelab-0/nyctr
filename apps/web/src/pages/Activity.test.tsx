@@ -483,3 +483,76 @@ describe('Activity when a collection stopped short', () => {
     expect(document.body.textContent).not.toContain('integration.collection_interrupted');
   });
 });
+
+describe('Activity rows about saved keys', () => {
+  it('words Forget, Re-encrypt and Make a new key, with no path, key or action name', async () => {
+    mockApi({
+      'GET /audit': [
+        event('a', 'secrets.forgotten', {
+          integration: 2,
+          model: 1,
+          notices: 1,
+          file: 'set aside',
+        }),
+        event('b', 'secrets.reencrypted', { source: 'server' }),
+        event('c', 'secrets.key_created', { source: 'generated' }),
+        event('d', 'secrets.forgotten', {
+          integration: 0,
+          model: 0,
+          notices: 0,
+          file: 'none to set aside',
+        }),
+      ],
+      'GET /users': [{ id: 'admin', name: 'Alex' }],
+      'GET /integrations': [],
+    });
+    render(<Activity />);
+    const forgotten = (await screen.findAllByText('Removed every saved key'))[0].closest('tr')!;
+    expect(forgotten.textContent).toContain(
+      '4 saved keys removed · the old key file was set aside',
+    );
+    expect(screen.getByText('Re-encrypted every saved key with the new key')).toBeTruthy();
+    expect(screen.getByText('Made a new key for saved keys')).toBeTruthy();
+    const none = screen.getAllByText('Removed every saved key')[1].closest('tr')!;
+    expect(none.textContent).toContain('0 saved keys removed · there was no key file to set aside');
+    expect(document.body.textContent).not.toMatch(/cannot describe|secrets\.|\.key/);
+  });
+
+  it('says a key was replaced instead of "0 fields changed"', async () => {
+    mockApi({
+      'GET /audit': [
+        event('a', 'integration.updated', {
+          name: 'Office DNS',
+          fields: [],
+          credential: 'stored',
+          key_action: 'replaced',
+        }),
+        event('b', 'notices.changed', {
+          credential: 'stored',
+          key_action: 'replaced',
+          address: 'https://hook.example',
+        }),
+        event('c', 'model.changed', { credential: 'stored', key_action: 'removed' }),
+        event('d', 'integration.updated', {
+          name: 'Gateway',
+          fields: ['name'],
+          key_action: 'kept',
+        }),
+      ],
+      'GET /users': [{ id: 'admin', name: 'Alex' }],
+      'GET /integrations': [],
+    });
+    render(<Activity />);
+    const source = (await screen.findByText('Edited the source Office DNS')).closest('tr')!;
+    expect(source.textContent).toContain('a key was replaced');
+    expect(source.textContent).not.toContain('0 fields');
+    const notices = screen.getByText('Changed where notices are sent').closest('tr')!;
+    expect(notices.textContent).toContain('a key was replaced');
+    expect(screen.getByText('Changed the model connection').closest('tr')!.textContent).toContain(
+      'a key was removed',
+    );
+    const kept = screen.getByText('Edited the source Gateway').closest('tr')!;
+    expect(kept.textContent).toContain('1 field changed');
+    expect(kept.textContent).not.toContain('key was');
+  });
+});

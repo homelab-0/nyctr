@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Check, TriangleAlert } from 'lucide-react';
 import { ApiError, api, post, put, useApi } from '../api';
 import { savedKeysChanged, watchForgottenKeys, whenForgottenSettled } from '../lib/key-cards';
 import { failureText } from '../lib/schedule';
@@ -56,7 +57,11 @@ function choiceOf(row: Notices): Choice {
 
 function savedByWords(savedBy: string | null): string {
   if (!savedBy) return '';
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(savedBy)) {
+  // An account id, or an email an identity provider sent in place of a name, is never shown.
+  if (
+    savedBy.includes('@') ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(savedBy)
+  ) {
     return ' by an administrator';
   }
   return ` by ${savedBy}`;
@@ -265,9 +270,12 @@ export function NoticesPanel() {
         )}
         {credential?.saved && (
           <p className="chips">
-            <span className="chip notice-key">
-              <span>Key saved</span>
-              <span>
+            <span className={`key-chip notice-key${credential.problem ? ' problem' : ''}`}>
+              <span className="key-chip-head">
+                {credential.problem ? <TriangleAlert size={13} /> : <Check size={13} />}
+                {credential.problem ? 'Key saved, but not usable' : 'Key saved'}
+              </span>
+              <span className="tiny muted">
                 {credential.saved_at ? (
                   <time dateTime={credential.saved_at}>
                     {new Date(credential.saved_at).toLocaleString()}

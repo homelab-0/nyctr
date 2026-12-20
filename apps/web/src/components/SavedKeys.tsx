@@ -44,6 +44,20 @@ const DONE: Record<'rotate' | 'reencrypt' | 'forget', string> = {
   forget: 'Every saved key has been removed. Type each one again where it is used.',
 };
 
+/**
+ * Typing works again at once when Nyctr has a key. For a key file the operator named, Nyctr
+ * cannot make one, so the person is told what to do instead of being asked to type into a lock.
+ */
+function afterForget(status: KeyStatus): string {
+  if (status.state === 'ready') return DONE.forget;
+  if (status.source === 'server')
+    return 'Every saved key has been removed. Give Nyctr a new key file. It is read the next time a key is used.';
+  // Nowhere lasting to keep a key: a restart would not help, so the status says what does.
+  if (status.message.startsWith('Nyctr has nowhere lasting'))
+    return `Every saved key has been removed. ${status.message}`;
+  return 'Every saved key has been removed. Restart Nyctr so it can make a new key, then type each one again.';
+}
+
 function tally(status: KeyStatus): string {
   if (!status.count) return 'No saved keys yet.';
   const head = status.count === 1 ? '1 saved key' : `${status.count} saved keys`;
@@ -124,7 +138,7 @@ export function SavedKeys() {
         setWord('');
         savedKeysForgotten();
       }
-      setNote(next.note || DONE[kind]);
+      setNote(next.note || (kind === 'forget' ? afterForget(next) : DONE[kind]));
     } catch (caught) {
       // Keep the count on screen. The read that follows says whether it is still true.
       if (kind === 'forget') setWord('');
@@ -163,6 +177,12 @@ export function SavedKeys() {
           >
             Make a new key
           </button>
+        )}
+        {server && (
+          <p className="aside">
+            Before you re-encrypt, put the new key on the first line of the key file and the current
+            key on the second.
+          </p>
         )}
         {server && (
           <button

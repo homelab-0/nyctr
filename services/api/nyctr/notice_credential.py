@@ -33,6 +33,8 @@ NEED_REMOVE = "Not saved. Remove the saved key before signing another way."
 PASTE = "Not saved. Paste a signing secret."
 NEED_NAME = "Not saved. The secret name has to start with NYCTR_NOTICE_SECRET_."
 FIELD = "signing_secret"
+EMPTY_KEY = "Not saved. Type the key."
+SPACED_KEY = "Not saved. A key has no spaces in it."
 OWNER = "notices"
 OWNER_ID = "signing"
 # The secret only computes a signature, so a new address keeps it. The column stores the hash.
@@ -93,12 +95,14 @@ def _appears(key: str, *fields) -> bool:
 
 def _typed_key(value) -> str:
     """Accept one visible key. Do not trim it, and do not repeat it in the refusal."""
+    if isinstance(value, str) and value == "":
+        raise HTTPException(422, EMPTY_KEY)
     if not isinstance(value, str) or value == "[stored]" or _MASK.fullmatch(value):
         raise HTTPException(422, NOT_A_KEY)
     if _REFERENCE.fullmatch(value):
         raise HTTPException(422, LOOKS_LIKE)
     if VISIBLE.fullmatch(value) is None:
-        raise HTTPException(422, NOT_A_KEY)
+        raise HTTPException(422, SPACED_KEY if re.search(r"\s", value) else NOT_A_KEY)
     return value
 
 
@@ -229,8 +233,8 @@ def metadata(db: Session, *, credential: str, secret_ref: str) -> dict:
     if settings is not None:
         try:
             open(db, settings, owner_kind=OWNER, owner_id=OWNER_ID, field=FIELD, binding=BINDING)
-        except Locked:
-            problem = LOCKED
+        except Locked as error:
+            problem = str(error)
         except Unusable:
             problem = UNUSABLE
     return {"source": "stored", "saved": True, "saved_at": utc(row["updated_at"]),
@@ -251,7 +255,8 @@ def _named(db: Session, actor: str | None) -> str | None:
     if person is None:
         return "an administrator"
     name = person.name.strip() if isinstance(person.name, str) else ""
-    return name or "an administrator"
+    # An identity provider that sends no name leaves the email in its place. It is not shown.
+    return "an administrator" if not name or "@" in name else name
 
 
 def refuse_locked_move(db: Session, previous: str, target: str, *, replacing: bool = False) -> None:
@@ -265,8 +270,8 @@ def refuse_locked_move(db: Session, previous: str, target: str, *, replacing: bo
         return
     try:
         value(db)
-    except Locked:
-        raise HTTPException(409, LOCKED) from None
+    except Locked as error:
+        raise HTTPException(409, str(error)) from None
     except Unusable:
         if replacing:
             return

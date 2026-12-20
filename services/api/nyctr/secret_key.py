@@ -21,6 +21,7 @@ TOKEN_LIMIT = 12000
 DEMO = "Saved keys are off in the demo."
 FROM_SERVER = "Key from the server"
 SERVER_UNREADABLE = "The key file the server provides can't be read. Ask whoever runs Nyctr to restore it."
+SERVER_NEW = "Give Nyctr a new key file. It is read the next time a key is used."
 DIFFERENT_KEY = ("These saved keys were locked with a different key. "
                  "Restore the matching key file, or remove the saved keys and type them again.")
 DAMAGED = "Nyctr's key file is damaged. Move it away so Nyctr can make a new one, or restore it from backup."
@@ -605,6 +606,68 @@ def _held(path: Path, create: bool = False) -> tuple[int, int]:
         _close(data_fd)
         raise
     return data_fd, keys_fd
+
+
+def make_under_hold(path: str | Path) -> bool:
+    """Make the generated key inside the hold this thread already has, with startup's checks and modes.
+
+    The hold keeps the data directory locked and ``keys`` open. The folder must be private and owned,
+    the file is created exclusively at 0600 and synced, and a symlink in its place is refused.
+    True means this call wrote the file.
+    """
+    name = _path(path)
+    if not getattr(_rotation, "held", False):
+        raise KeyUnavailable()
+    _data_fd, keys_fd = _rotation.fds
+    try:
+        wrote = _finish_create(keys_fd, name)
+        if not _sync_published(name):
+            raise KeyUnavailable()
+    except OSError:
+        raise KeyUnavailable() from None
+    return wrote
+
+
+def discard_unfinished(path: str | Path) -> bool:
+    """Remove a regular file this hold's own failed attempt left behind, so the next start can make one.
+
+    Only meant for a path that was missing when the hold began: the hold keeps every other writer out,
+    so anything regular there now came from that attempt. Returns True when the name is gone.
+    """
+    name = _path(path)
+    if not getattr(_rotation, "held", False):
+        return False
+    _data_fd, keys_fd = _rotation.fds
+    try:
+        found = os.lstat(name.name, dir_fd=keys_fd)
+        if not stat.S_ISREG(found.st_mode):
+            return False
+        os.unlink(name.name, dir_fd=keys_fd)
+        os.fsync(keys_fd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def folder_is_private(path: str | Path) -> bool:
+    """Whether the folder holding the key is owned by Nyctr with no group or world access."""
+    try:
+        info = os.lstat(_path(path).parent)
+    except (OSError, KeyUnavailable):
+        return False
+    return stat.S_ISDIR(info.st_mode) and _owned(info) and not info.st_mode & 0o077
+
+
+def can_keep(data_dir: str) -> bool:
+    """Whether the data directory is one startup would keep a key in (owner, mode, no link)."""
+    return _can_keep(data_dir)
+
+
+def on_separate_mount(data_dir: str) -> bool:
+    """Whether the data directory is on its own lasting filesystem, the test startup applies."""
+    return _separate_mount(data_dir)
 
 
 def hold_for_rotation(path: str | Path, create: bool = False) -> None:

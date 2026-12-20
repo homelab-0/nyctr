@@ -22,6 +22,14 @@ CHECK_PLAIN = b"nyctr-key-check/1"
 PURPOSE = "nyctr-secret/1"
 CONFLICT = "Someone else saved this first. Reload and try again."
 LOCKED = "Saved keys are locked. Ask whoever runs Nyctr to restore the key file."
+NO_KEY = "Nyctr has no key to lock saved keys with right now. Restart Nyctr and it will make one."
+NEW_FILE = secret_key.SERVER_NEW
+PRIVATE_FOLDER = ("Saved keys are removed, but Nyctr's keys folder is not private. "
+                  "Set it to mode 0700 owned by Nyctr, then restart Nyctr.")
+RENEW_NOTE = "Saved keys are removed, but Nyctr could not make its new key yet. Restart Nyctr and it will make one."
+RESTORE_OR_FORGET = ("Restore the key file Nyctr used before, or use Forget saved keys before "
+                     "giving Nyctr a new one.")
+LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE, RESTORE_OR_FORGET, secret_key.NOWHERE})
 UNUSABLE = "This saved key can't be used. Type it again."
 SERVER_ROTATE = ("This key comes from the server. Put the new key and the current one in the key file, "
                  "then re-encrypt.")
@@ -46,8 +54,8 @@ PLAIN_KEYS = ("binding", "field", "owner_id", "owner_kind", "purpose", "v", "val
 
 
 class Locked(Exception):
-    def __init__(self):
-        super().__init__(LOCKED)
+    def __init__(self, message: str = LOCKED):
+        super().__init__(message if message in LOCKED_TEXTS else LOCKED)
 
 
 class Unusable(Exception):
@@ -203,7 +211,12 @@ def report(db: Session, settings: Settings, attention: str = "") -> dict[str, st
             _live(settings, count, check, opened, inspect=True), secret_count=count)
         owners = _owners(db)
     shown = attention if decision.state == "ready" and attention == secret_key.MADE else ""
-    return {"state": decision.state, "message": decision.message, "source": decision.source,
+    message = decision.message
+    # With nothing saved, an unreadable key file the operator named has nothing to restore.
+    # A check token that is still stored belongs to the old file, so a new file cannot open it.
+    if decision.state == "locked" and decision.source == "server" and not count:
+        message = NEW_FILE if check == "none" else RESTORE_OR_FORGET
+    return {"state": decision.state, "message": message, "source": decision.source,
             "location": decision.location, "count": count, "attention": shown, "owners": owners}
 
 
@@ -214,9 +227,22 @@ def _path_or_locked(db: Session, settings: Settings) -> str:
     if not path:
         raise Locked()
     count, check, opened = _facts(db, path)
-    if _live(settings, count, check, opened, inspect=True).state != "ready":
-        raise Locked()
+    decision = _live(settings, count, check, opened, inspect=True)
+    if decision.state != "ready":
+        raise Locked(_why_locked(settings, count, check, path, decision))
     return path
+
+
+def _why_locked(settings: Settings, count: int, check: str, path: str, decision: secret_key.Decision) -> str:
+    """The sentence for a key that cannot be used. With nothing saved there is no file to restore."""
+    if count:
+        return LOCKED
+    if settings.secret_key_file:
+        return NEW_FILE if check == "none" else RESTORE_OR_FORGET
+    # A restart makes a key only where startup would. Without a lasting folder it stays unavailable.
+    if decision.message == secret_key.NOWHERE:
+        return secret_key.NOWHERE
+    return NO_KEY if secret_key.file_state(path) == "missing" else LOCKED
 
 
 def _release_save(session: Session, transaction) -> None:
@@ -579,6 +605,46 @@ def _forget_rows(db: Session, settings: Settings, actor: str, absent: bool = Fal
             flag.updated_at = utcnow()
     # A generated key file that was already gone is recorded, the way a set-aside file is.
     return _record(db, actor, "secrets.forgotten", **counts, **({"file": "none to set aside"} if absent else {}))
+
+
+def renew_key(db: Session, settings: Settings) -> bool:
+    """Make the generated key again once Forget has set the old one aside, under Forget's own hold.
+
+    An operator file is never written. A missing file is made with startup's folder and file checks,
+    only on a lasting mount when one is required, and the check token is sealed under it. True means
+    a key was made.
+    """
+    if settings.mode == "demo" or settings.secret_key_file or not settings.data_dir:
+        return False
+    path = key_path(settings)
+    if not path or secret_key.file_state(path) != "missing":
+        return False
+    # The same two refusals startup makes before it writes a key.
+    if settings.data_dir_mounted and not secret_key.on_separate_mount(settings.data_dir):
+        return False
+    if not secret_key.can_keep(settings.data_dir):
+        return False
+    try:
+        secret_key.make_under_hold(path)
+        token = secret_key.seal(CHECK_PLAIN, path).decode()
+    except secret_key.KeyUnavailable:
+        # A half-written file would read as damaged and block the next start. The path was missing
+        # when this hold began, so what is there now is this attempt's own.
+        if secret_key.file_state(path) != "missing" and not secret_key.discard_unfinished(path):
+            raise Refused(secret_key.DAMAGED) from None
+        # A restart cannot fix a folder startup would also refuse to put a key in.
+        if not secret_key.folder_is_private(path):
+            raise Refused(PRIVATE_FOLDER) from None
+        raise Refused(RENEW_NOTE) from None
+    current = db.get(Setting, CHECK_KEY)
+    if current is None:
+        db.add(Setting(key=CHECK_KEY, value={"token": token}, updated_by="nyctr"))
+    else:
+        current.value = {"token": token}
+        current.updated_by = "nyctr"
+        current.updated_at = utcnow()
+    db.commit()
+    return True
 
 
 def retire_generated(settings: Settings) -> bool:

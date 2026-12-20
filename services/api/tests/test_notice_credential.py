@@ -13,10 +13,10 @@ from sqlalchemy import func, select
 from test_collection_store import postgres_database
 from test_notices import _close, _serve
 
-from nyctr import assistant, notices
+from nyctr import assistant, notice_credential, notices
 from nyctr.models import AccessRequest, Audit, Integration, Notice, Observation, Secret, Setting, User, utcnow
 from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
-from nyctr.source_credential import COPIED, LOOKS_LIKE, NOT_A_KEY, STORED_NAME
+from nyctr.source_credential import COPIED, LOOKS_LIKE, STORED_NAME
 
 CANARY = "fabricated-canary-NOTICE-KEY-4b1d"
 KEY = "fabricated-notice-key-typed"
@@ -248,7 +248,7 @@ def test_the_canary_stays_out_of_responses_audit_attention_logs_and_the_evidence
                                 json=_body(origin, api_key="NYCTR_NOTICE_SECRET_OFFICE"))
             assert shaped.status_code == 422 and shaped.json()["detail"] == LOOKS_LIKE
             padded = client.put("/api/notices", headers=headers, json=_body(origin, api_key=f" {CANARY}"))
-            assert padded.status_code == 422 and padded.json()["detail"] == NOT_A_KEY
+            assert padded.status_code == 422 and padded.json()["detail"] == notice_credential.SPACED_KEY
             surfaces = [
                 saved.text, tested.text, stale.text, shaped.text, padded.text,
                 client.get("/api/notices", headers=headers).text,
@@ -457,6 +457,25 @@ def test_saved_by_an_unnamed_account_is_an_administrator(tmp_path, request, kind
 
 
 @BOTH
+def test_saved_by_an_account_named_by_its_email_is_an_administrator(tmp_path, request, kind):
+    """An identity provider that sends no name leaves the email as the display name. The card never shows it."""
+    with _desk(tmp_path, request, kind, []) as (_server, origin, app, client, headers):
+        assert client.put("/api/notices", headers=headers, json=_body(origin)).status_code == 200
+        with app.state.session_factory() as db:
+            admin = db.scalar(select(User))
+            admin.email = admin.name = "pat.example@sso.example.test"
+            db.commit()
+        response = client.get("/api/notices", headers=headers)
+        assert response.json()["credential"]["saved_by"] == "an administrator"
+        assert "sso.example.test" not in response.text
+        # A name that only holds an @ is treated the same way.
+        with app.state.session_factory() as db:
+            db.scalar(select(User)).name = "Pat @ Example"
+            db.commit()
+        assert client.get("/api/notices", headers=headers).json()["credential"]["saved_by"] == "an administrator"
+
+
+@BOTH
 def test_a_keep_refuses_an_address_that_contains_the_saved_key(tmp_path, request, kind):
     """Keeping the address, or the old card saving it, does not store the key in the path."""
     with _desk(tmp_path, request, kind, []) as (_server, origin, _app_unused, client, headers):
@@ -611,3 +630,19 @@ def test_replace_between_open_and_revision_read(tmp_path, request, kind, monkeyp
         assert fired
         for hit in server.hits:
             assert not notices.verify(KEY, hit["body"], hit["headers"].get("x-nyctr-signature", ""))
+
+
+def test_a_notice_key_refusal_says_what_is_wrong_and_never_repeats_the_value():
+    from fastapi import HTTPException
+
+    from nyctr import notice_credential
+
+    for value, expected in (("", notice_credential.EMPTY_KEY), ("two words", notice_credential.SPACED_KEY),
+                            ("tab\there", notice_credential.SPACED_KEY),
+                            ("\u00e9clair", notice_credential.NOT_A_KEY), (7, notice_credential.NOT_A_KEY)):
+        with pytest.raises(HTTPException) as refused:
+            notice_credential._typed_key(value)
+        assert refused.value.status_code == 422 and refused.value.detail == expected
+        assert "two words" not in refused.value.detail
+    assert notice_credential.EMPTY_KEY == "Not saved. Type the key."
+    assert notice_credential.SPACED_KEY == "Not saved. A key has no spaces in it."

@@ -65,7 +65,7 @@ from sqlalchemy.orm import Session
 from . import __version__, model_credential
 from .config import Settings
 from .models import Setting, utcnow
-from .secret_store import LOCKED, UNUSABLE, Locked, Unusable, hold_save
+from .secret_store import LOCKED_TEXTS, UNUSABLE, Locked, Unusable, hold_save
 from .secret_store import Refused as StoreRefused
 
 KEY = "model_connection"
@@ -390,7 +390,7 @@ def describe(db: Session, settings: Settings) -> dict:
     now = in_force(db, settings)
     kind = _choice(db, settings, now)
     shown = problem(now, settings, db)
-    fault = shown if shown in {LOCKED, UNUSABLE} else None
+    fault = shown if shown in LOCKED_TEXTS or shown == UNUSABLE else None
     return {**asdict(now), "connected": now.connected, "key": _label(now, settings, kind), "problem": shown,
             "editable": settings.mode != "demo", "hosts": sorted(_written(origin) for origin in
                                                                  allowed_origins(settings)),
@@ -506,8 +506,8 @@ def _open_choice(db: Session, settings: Settings, current: InForce) -> str | Non
     if kind == "stored":
         try:
             return model_credential.open_key(db, settings, current.endpoint)
-        except Locked:
-            raise Refused(LOCKED) from None
+        except Locked as error:
+            raise Refused(str(error)) from None
         except Unusable:
             raise Refused(UNUSABLE) from None
     if kind == "none":
