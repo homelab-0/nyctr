@@ -287,14 +287,32 @@ def _upgrade_to_9(connection):
 
 # Statements that start a SQLite transaction. The driver's own mode covers the first four but not DDL.
 _WRITES = {"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP", "SAVEPOINT"}
-# The first keyword of a statement, after any whitespace and any -- or /* */ comments.
-_FIRST_WORD = re.compile(r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*([A-Za-z]+)", re.DOTALL)
+_KEYWORD = re.compile(r"[A-Za-z]+")
 
 
 def _starts_write(statement: str) -> bool:
-    """True when the statement writes or changes the schema. An empty statement does neither."""
-    found = _FIRST_WORD.match(statement)
-    return found is not None and found.group(1).upper() in _WRITES
+    """True when the statement writes or changes the schema. An empty statement does neither.
+
+    Leading whitespace and -- or /* */ comments are skipped in one pass, so the time is linear.
+    """
+    i, end = 0, len(statement)
+    while i < end:
+        if statement[i].isspace():
+            i += 1
+        elif statement.startswith("--", i):
+            line = statement.find("\n", i)
+            if line < 0:
+                return False
+            i = line + 1
+        elif statement.startswith("/*", i):
+            close = statement.find("*/", i + 2)
+            if close < 0:
+                return False
+            i = close + 2
+        else:
+            break
+    found = _KEYWORD.match(statement, i)
+    return found is not None and found.group().upper() in _WRITES
 
 
 def make_engine(database_url: str):

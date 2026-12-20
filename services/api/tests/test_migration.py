@@ -1,5 +1,7 @@
 """Upgrading an older database keeps every row and adds what the newer schema needs."""
 
+import time
+
 import pytest
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.exc import IntegrityError
@@ -686,3 +688,11 @@ def test_a_sqlite_requests_rebuild_stopped_after_the_rename_keeps_every_row_and_
 def test_a_statement_starts_a_sqlite_transaction_only_when_it_writes(statement, writes):
     """Leading whitespace and comments are skipped, and a blank statement is not a write."""
     assert _starts_write(statement) is writes
+
+
+@pytest.mark.parametrize("statement", [" " * 10_000, "/**/" * 10_000, " " * 10_000 + "INSERT", "-- x\n" * 5_000])
+def test_a_long_run_of_blanks_or_comments_is_classified_at_once(statement):
+    """The check runs before every SQLite statement, so it must not backtrack on a long run."""
+    started = time.perf_counter()
+    _starts_write(statement)
+    assert time.perf_counter() - started < 0.1
