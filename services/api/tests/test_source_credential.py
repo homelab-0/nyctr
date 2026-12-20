@@ -17,11 +17,11 @@ from nyctr.models import Audit, Integration, Secret, User, utcnow
 from nyctr.secret_store import CONFLICT, LOCKED, UNUSABLE
 from nyctr.source_credential import (
     COPIED,
+    EMPTY_KEY,
     LOOKS_LIKE,
     NEED_KEY,
     NEED_NAME,
     NEED_REMOVE,
-    EMPTY_KEY,
     SPACED_KEY,
     UNREADABLE,
 )
