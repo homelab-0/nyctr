@@ -596,6 +596,10 @@ def forget(db: Session, settings: Settings, actor: str) -> str:
     # Only the generated file's folder is made again. An operator-named file keeps its refusal.
     absent = False
     if path:
+        # Where startup would not make a key, Forget does not make a keys folder either. It says what the
+        # status says. This is the same decision the status read uses, and it is made before anything is created.
+        if not settings.secret_key_file and _nowhere(db, settings, path):
+            raise Refused(secret_key.NOWHERE)
         try:
             secret_key.hold_for_rotation(path, create=not settings.secret_key_file)
         except secret_key.KeyUnavailable as error:

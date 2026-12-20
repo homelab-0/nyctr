@@ -94,3 +94,67 @@ def test_a_first_save_is_recorded_as_saved_and_a_later_one_as_replaced(tmp_path,
         assert _actions(app, "integration.updated") == ["replaced"]
         assert _actions(app, "model.changed") == ["saved", "replaced"]
         assert _actions(app, "notices.changed") == ["saved", "replaced"]
+
+
+def test_forget_makes_no_keys_folder_where_startup_would_make_no_key(tmp_path, request, monkeypatch):
+    """A writable folder that is not its own mount is no lasting home: Forget refuses like a save does."""
+    monkeypatch.setattr(secret_key, "_separate_mount", lambda _data_dir: False)
+    app, data = _app(tmp_path, request, "sqlite", data_dir_mounted=True)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert not (data / "keys").exists()
+        status = client.get("/api/secrets/status", headers=headers).json()
+        assert status["state"] == "unavailable" and status["message"] == secret_key.NOWHERE
+        forgotten = client.post(FORGET, headers=headers, json=WORD)
+        assert forgotten.status_code == 409
+        assert forgotten.json()["detail"] == secret_key.NOWHERE
+        assert not (data / "keys").exists()
+        refused = client.post("/api/integrations", headers=headers, json=TYPED)
+        assert refused.status_code == 409 and refused.json()["detail"] == status["message"]
+        assert client.get("/api/secrets/status", headers=headers).json()["message"] == status["message"]
+
+
+def _lost_file_then_forgotten(tmp_path, request):
+    target = tmp_path / "held.key"
+    _write(target, [Fernet.generate_key()])
+    root = tmp_path / "operator"
+    root.mkdir()
+    app, _data = _app(root, request, "sqlite", secret_key_file=str(target))
+    return app, target
+
+
+def test_model_test_and_collection_ask_for_a_new_file_after_a_lost_file_is_forgotten(tmp_path, request):
+    app, target = _lost_file_then_forgotten(tmp_path, request)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        source = _source(client, headers, "Before").json()
+        assert _model(client, headers).status_code == 200
+        target.unlink()
+        client.post(FORGET, headers=headers, json=WORD)
+        tested = client.post("/api/model/test", headers=headers)
+        assert tested.status_code == 409 and secret_key.SERVER_NEW in tested.json()["detail"]
+        assert "Type it again" not in tested.text
+        collected = client.post(f"/api/integrations/{source['id']}/sync", headers=headers)
+        assert collected.status_code == 409 and collected.json()["detail"] == secret_key.SERVER_NEW
+
+
+def test_notices_with_no_setting_or_signing_off_ask_for_a_new_file_after_forget(tmp_path, request):
+    from nyctr.models import Setting
+    from nyctr.notices import KEY
+    app, target = _lost_file_then_forgotten(tmp_path, request)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert client.put("/api/notices", headers=headers, json=NOTICE).status_code == 200
+        target.unlink()
+        client.post(FORGET, headers=headers, json=WORD)
+        with app.state.session_factory() as db:
+            row = db.get(Setting, KEY)
+            saved = dict(row.value)
+            # Signing switched off, and then no setting row at all: both still follow Forget.
+            row.value = {**saved, "credential": "none"}
+            db.commit()
+        assert client.get("/api/notices", headers=headers).json()["problem"] == secret_key.SERVER_NEW
+        with app.state.session_factory() as db:
+            db.delete(db.get(Setting, KEY))
+            db.commit()
+        assert client.get("/api/notices", headers=headers).json()["problem"] == secret_key.SERVER_NEW
