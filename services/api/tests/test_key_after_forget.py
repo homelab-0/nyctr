@@ -222,3 +222,31 @@ def test_the_status_read_after_forget_gives_the_same_new_file_sentence_as_the_an
         answer = client.post(FORGET, headers=headers, json=WORD).json()
         read = client.get("/api/secrets/status", headers=headers).json()
         assert answer["message"] == read["message"] == secret_key.SERVER_NEW
+
+
+def test_a_lost_operator_file_with_a_check_still_stored_asks_to_restore_or_forget(tmp_path, request):
+    """A new file cannot open the old check, so it is not offered as the way out until Forget removes it."""
+    target = tmp_path / "held.key"
+    _write(target, [Fernet.generate_key()])
+    root = tmp_path / "operator"
+    root.mkdir()
+    app, _data = _app(root, request, "sqlite", secret_key_file=str(target))
+    typed = {"provider": "nextdns", "name": "After", "config": {"profile_id": "abc125"},
+             "secret_ref": "", "credential": "stored", "key_action": "replace", "api_key": CANARY}
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        with app.state.session_factory() as db:
+            assert db.get(Setting, secret_store.CHECK_KEY) is not None and not secret_store._owners(db)["integration"]
+        target.unlink()
+        read = client.get("/api/secrets/status", headers=headers).json()
+        assert read["state"] == "locked" and read["message"] == secret_store.RESTORE_OR_FORGET
+        _write(target, [Fernet.generate_key()])
+        refused = client.post("/api/integrations", headers=headers, json=typed)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.RESTORE_OR_FORGET
+        assert "new key file" not in refused.text and CANARY not in refused.text
+        # Forget removes the old check. Then the new file is the way out, and typing works.
+        target.unlink()
+        answer = client.post(FORGET, headers=headers, json=WORD).json()
+        assert answer["message"] == secret_key.SERVER_NEW
+        _write(target, [Fernet.generate_key()])
+        assert client.post("/api/integrations", headers=headers, json=typed).status_code == 201

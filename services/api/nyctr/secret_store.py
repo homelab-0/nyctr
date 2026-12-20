@@ -27,7 +27,9 @@ NEW_FILE = secret_key.SERVER_NEW
 PRIVATE_FOLDER = ("Saved keys are removed, but Nyctr's keys folder is not private. "
                   "Set it to mode 0700 owned by Nyctr, then restart Nyctr.")
 RENEW_NOTE = "Saved keys are removed, but Nyctr could not make its new key yet. Restart Nyctr and it will make one."
-LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE, secret_key.NOWHERE})
+RESTORE_OR_FORGET = ("Restore the key file Nyctr used before, or use Forget saved keys before "
+                     "giving Nyctr a new one.")
+LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE, RESTORE_OR_FORGET, secret_key.NOWHERE})
 UNUSABLE = "This saved key can't be used. Type it again."
 SERVER_ROTATE = ("This key comes from the server. Put the new key and the current one in the key file, "
                  "then re-encrypt.")
@@ -211,8 +213,9 @@ def report(db: Session, settings: Settings, attention: str = "") -> dict[str, st
     shown = attention if decision.state == "ready" and attention == secret_key.MADE else ""
     message = decision.message
     # With nothing saved, an unreadable key file the operator named has nothing to restore.
+    # A check token that is still stored belongs to the old file, so a new file cannot open it.
     if decision.state == "locked" and decision.source == "server" and not count:
-        message = NEW_FILE
+        message = NEW_FILE if check == "none" else RESTORE_OR_FORGET
     return {"state": decision.state, "message": message, "source": decision.source,
             "location": decision.location, "count": count, "attention": shown, "owners": owners}
 
@@ -226,16 +229,16 @@ def _path_or_locked(db: Session, settings: Settings) -> str:
     count, check, opened = _facts(db, path)
     decision = _live(settings, count, check, opened, inspect=True)
     if decision.state != "ready":
-        raise Locked(_why_locked(settings, count, path, decision))
+        raise Locked(_why_locked(settings, count, check, path, decision))
     return path
 
 
-def _why_locked(settings: Settings, count: int, path: str, decision: secret_key.Decision) -> str:
+def _why_locked(settings: Settings, count: int, check: str, path: str, decision: secret_key.Decision) -> str:
     """The sentence for a key that cannot be used. With nothing saved there is no file to restore."""
     if count:
         return LOCKED
     if settings.secret_key_file:
-        return NEW_FILE
+        return NEW_FILE if check == "none" else RESTORE_OR_FORGET
     # A restart makes a key only where startup would. Without a lasting folder it stays unavailable.
     if decision.message == secret_key.NOWHERE:
         return secret_key.NOWHERE
