@@ -207,8 +207,13 @@ def write(db: Session, settings, plan: Plan, actor: str) -> None:
         value=plan.api_key or "", actor=actor)
 
 
-def recorded(credential: str, action: str) -> dict[str, str]:
-    """The audit fields. They name the choice, the action and the field, never the value."""
+def recorded(credential: str, action: str, had_key: bool = True) -> dict[str, str]:
+    """The audit fields. They name the choice, the action and the field, never the value.
+
+    A first save is recorded as saved, and replaced only when a key was there before.
+    """
+    if action == "replaced" and not had_key:
+        action = "saved"
     return {"credential": credential, "key_action": action, "field": FIELD}
 
 

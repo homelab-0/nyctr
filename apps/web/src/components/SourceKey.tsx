@@ -2,19 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, KeyRound, TriangleAlert } from 'lucide-react';
 import { useAuth } from '../auth';
 import type { SourceCredential } from '../types';
+import { when } from '../lib/format';
 import { Field } from './ui';
 
 export type KeyChoice = 'stored' | 'server';
-
-const when = (value: string | null) =>
-  value
-    ? new Date(value).toLocaleDateString('en-GB', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-        timeZone: 'UTC',
-      })
-    : 'an unknown date';
 
 /** Says a key is saved, when, and by whom, and any reason it cannot be used. Never the key. */
 export function KeyChip({ credential }: { credential?: SourceCredential }) {

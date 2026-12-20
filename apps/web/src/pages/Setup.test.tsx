@@ -806,6 +806,7 @@ describe('saved keys on the installation tab', () => {
     await user.click(within(model).getByRole('button', { name: 'Replace key' }));
     await user.type(within(model).getByLabelText(/^New key/), 'typed-model-key');
     await user.type(endpoint, '/edited');
+    await user.click(within(notices).getByRole('button', { name: 'Replace key' }));
     await user.type(within(notices).getByLabelText(/^Signing secret/), 'typed-notice-key');
     await user.type(address, '/edited');
     await user.type(

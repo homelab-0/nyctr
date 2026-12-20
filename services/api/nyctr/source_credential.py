@@ -19,7 +19,19 @@ from sqlalchemy.orm import Session
 
 from .connector_secret import SECRET_REF
 from .models import utc
-from .secret_store import CONFLICT, LOCKED, UNUSABLE, VISIBLE, Locked, Unusable, describe, drop, open, put
+from .secret_store import (
+    CONFLICT,
+    LOCKED,
+    UNUSABLE,
+    VISIBLE,
+    Locked,
+    Unusable,
+    describe,
+    drop,
+    open,
+    put,
+    retype,
+)
 
 UNREADABLE = "That request could not be read."
 NOT_A_KEY = "Not saved. That value is not a key that can be saved."
@@ -303,8 +315,13 @@ def forget(db: Session, settings, owner_id: str) -> tuple[str, str]:
     return "stored", "removed"
 
 
-def recorded(credential: str, action: str) -> dict[str, str]:
-    """The audit fields. They name the choice, the action and the field, never the value."""
+def recorded(credential: str, action: str, had_key: bool = True) -> dict[str, str]:
+    """The audit fields. They name the choice, the action and the field, never the value.
+
+    A first save is recorded as saved, and replaced only when a key was there before.
+    """
+    if action == "replaced" and not had_key:
+        action = "saved"
     return {"credential": credential, "key_action": action, "field": FIELD}
 
 
@@ -316,7 +333,7 @@ def view(db: Session, integration) -> dict:
         # An empty name is how a typed key is stored. Once that row is gone, the source asks for it again.
         if settings is not None and settings.mode != "demo" and integration.secret_ref == "":
             return {"source": "stored", "saved": False, "saved_at": None, "saved_by": None,
-                    "revision": None, "problem": UNUSABLE}
+                    "revision": None, "problem": retype(db, settings)}
         return {"source": "server", "saved": False, "saved_at": None, "saved_by": None,
                 "revision": None, "problem": None}
     settings = db.info.get("settings")

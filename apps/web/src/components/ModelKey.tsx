@@ -2,17 +2,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, KeyRound, TriangleAlert } from 'lucide-react';
 import { useSignedInId } from '../auth';
 import type { ModelCredential, ModelKeyChoice } from '../types';
+import { when } from '../lib/format';
 import { Field } from './ui';
-
-const when = (value: string | null) =>
-  value
-    ? new Date(value).toLocaleDateString('en-GB', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-        timeZone: 'UTC',
-      })
-    : 'an unknown date';
 
 /** Says a key is saved, when, and by whom, and any reason it cannot be used. Never the key. */
 export function ModelKeyChip({ credential }: { credential: ModelCredential }) {
