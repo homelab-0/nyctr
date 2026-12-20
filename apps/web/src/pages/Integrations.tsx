@@ -689,9 +689,13 @@ export default function Integrations({ sources = [] }: { sources?: Rules['source
                 {/* Sample data was never collected, so the demo gives it no collection time. */}
                 {!demo && (
                   <div className="integration-meta">
-                    <span>{integration.last_error ? 'Last successful collection' : 'Last collected'}</span>
+                    <span>
+                      {integration.last_error ? 'Last successful collection' : 'Last collected'}
+                    </span>
                     <strong>
-                      {integration.last_sync ? relativeTime(integration.last_sync) : 'Never collected'}
+                      {integration.last_sync
+                        ? relativeTime(integration.last_sync)
+                        : 'Never collected'}
                     </strong>
                   </div>
                 )}

@@ -289,8 +289,13 @@ function RulePanel({ rules, reload }: { rules: Rules; reload: () => void }) {
               <b>Nyctr is read-only for your DNS source, so this rule cannot open anything yet.</b>
               <p>
                 Requests are still scored and shown. To let the rule act, an operator names the
-                source's integration ({[...new Map(openers.map((source) => [source.provider, source.provider_name])).values()].join(', ')}) in
-                NYCTR_PROVIDER_WRITES on the server.
+                source's integration (
+                {[
+                  ...new Map(
+                    openers.map((source) => [source.provider, source.provider_name]),
+                  ).values(),
+                ].join(', ')}
+                ) in NYCTR_PROVIDER_WRITES on the server.
               </p>
             </div>
           </div>

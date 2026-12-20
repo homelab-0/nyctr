@@ -981,10 +981,7 @@ describe('editing a saved source', () => {
     );
     // It has collected, so where it reads is fixed and the form says why; numbers stay editable.
     expect(within(dialog).getByLabelText(/^Address/)).toHaveProperty('readOnly', true);
-    expect(within(dialog).getByLabelText(/^Server secret name/)).toHaveProperty(
-      'readOnly',
-      true,
-    );
+    expect(within(dialog).getByLabelText(/^Server secret name/)).toHaveProperty('readOnly', true);
     expect(within(dialog).getByText(/already collected, so where it reads/)).toBeDefined();
     // Fields that can no longer change say so in their label; the one that can does not.
     expect(within(dialog).getByLabelText(/^Address \(cannot be changed\)/)).toBeDefined();
@@ -1020,10 +1017,7 @@ describe('editing a saved source', () => {
     await interaction.click(screen.getByRole('button', { name: 'Edit' }));
     const dialog = await screen.findByRole('dialog', { name: 'Edit source' });
     expect(within(dialog).getByLabelText(/^Address/)).toHaveProperty('readOnly', false);
-    expect(within(dialog).getByLabelText(/^Server secret name/)).toHaveProperty(
-      'readOnly',
-      false,
-    );
+    expect(within(dialog).getByLabelText(/^Server secret name/)).toHaveProperty('readOnly', false);
     expect(within(dialog).getByText(/has not collected yet, so every field/)).toBeDefined();
     expect(within(dialog).queryByText(/already collected/)).toBeNull();
     expect(within(dialog).queryByLabelText(/\(cannot be changed\)/)).toBeNull();
@@ -1456,9 +1450,7 @@ describe('typing a source key', () => {
       within(dialog).getByRole('button', { name: 'Replace key' }),
     );
     await interaction.click(within(dialog).getByRole('button', { name: 'Remove key' }));
-    expect(document.activeElement).toBe(
-      within(dialog).getByLabelText(/^Server secret name/),
-    );
+    expect(document.activeElement).toBe(within(dialog).getByLabelText(/^Server secret name/));
     await interaction.click(within(dialog).getByRole('button', { name: 'Keep the saved key' }));
     expect(document.activeElement).toBe(
       within(dialog).getByRole('button', { name: 'Replace key' }),

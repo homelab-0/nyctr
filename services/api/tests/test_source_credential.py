@@ -21,8 +21,6 @@ from nyctr.source_credential import (
     NEED_KEY,
     NEED_NAME,
     NEED_REMOVE,
-    EMPTY_KEY,
-    NOT_A_KEY,
     SPACED_KEY,
     UNREADABLE,
 )
