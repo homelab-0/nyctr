@@ -153,11 +153,13 @@ host, the volumes or the Nyctr process can read both the key and what it opens.
 
 ### Losing the key
 
-If the key volume was replaced with an empty one, Forget is refused with the
-locked sentence, because Nyctr cannot open a `keys` folder that is not there.
-Make the folder first: `keys` inside the data directory (`/var/lib/nyctr`, or
-`/var/lib/nyctr/data` with the chart), owned by UID 10001 with mode 0700. Then
-Forget works.
+If the key volume was replaced with an empty one, Forget still works for the key
+Nyctr generates. It makes the missing `keys` folder itself, inside the data
+directory (`/var/lib/nyctr`, or `/var/lib/nyctr/data` with the chart), with mode
+0700, and records in the activity record that there was no key file to set aside.
+A `keys` path that is a link or a file is still refused. A key file you named
+yourself still needs its own folder: Forget does not make it, and is refused with
+the locked sentence until you do.
 
 Choose **Forget saved keys** on the card and type the word `forget`. It removes
 every saved key and its check in one step, and is recorded in the activity record

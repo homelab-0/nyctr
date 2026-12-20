@@ -1,6 +1,7 @@
 """Forget removes every saved key, sets a generated file aside, and asks for a typed key again."""
 
 import json
+import shutil
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -373,3 +374,112 @@ def test_a_source_save_holds_the_key_before_its_first_write(tmp_path, monkeypatc
             forgetter.join(30)
     assert 409 in errors
     assert not any(isinstance(item, Exception) for item in errors)
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_forget_makes_the_keys_folder_again_when_the_key_volume_was_lost(tmp_path, request, engine_kind):
+    """A lost keys folder is the recovery Forget exists for. It is made again with startup's mode."""
+    app, data = _app(tmp_path, request, engine_kind)
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        shutil.rmtree(data / "keys")
+        forgotten = client.post(FORGET, headers=headers, json=WORD)
+        assert forgotten.status_code == 200, forgotten.text
+        assert CANARY not in forgotten.text
+        assert forgotten.json()["count"] == 0
+        keys = data / "keys"
+        assert keys.is_dir() and not keys.is_symlink() and keys.stat().st_mode & 0o777 == 0o700
+        assert list(keys.iterdir()) == []
+        assert _rows(app) == ([], None)
+        assert _audit(app, "secrets.forgotten")["details"] == {
+            "integration": 1, "model": 0, "notices": 0, "file": "none to set aside"}
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+@pytest.mark.parametrize("stand_in", ["dangling-link", "link-to-folder", "file"])
+def test_forget_still_refuses_a_keys_path_that_is_not_a_folder(tmp_path, request, engine_kind, stand_in):
+    """A link or a file where the folder belongs is refused. Nothing is made, followed or removed.
+
+    The link to a real folder is the one that catches a missing O_NOFOLLOW: the refusal would
+    otherwise pass through the link and clear the saved keys.
+    """
+    app, data = _app(tmp_path, request, engine_kind)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        shutil.rmtree(data / "keys")
+        keys = data / "keys"
+        if stand_in == "file":
+            keys.write_bytes(b"not a folder")
+        else:
+            keys.symlink_to(elsewhere if stand_in == "link-to-folder" else tmp_path / "gone")
+        refused = client.post(FORGET, headers=headers, json=WORD)
+        # A file where the folder belongs reads as a damaged key file. A link is the locked sentence.
+        assert refused.status_code == 409 and CANARY not in refused.text
+        assert refused.json()["detail"] == (secret_key.DAMAGED if stand_in == "file" else secret_store.LOCKED)
+        assert keys.is_symlink() == (stand_in != "file") and keys.is_file() == (stand_in == "file")
+        if stand_in == "file":
+            assert keys.read_bytes() == b"not a folder"
+        assert not (tmp_path / "gone").exists() and list(elsewhere.iterdir()) == []
+        assert len(_rows(app)[0]) == 1
+        assert _audit(app, "secrets.forgotten") is None
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_link_planted_around_the_folder_being_made_is_refused(tmp_path, request, engine_kind, when, monkeypatch):
+    """A link that appears just before the folder is made, or just after, is not followed.
+
+    Before: mkdir finds a link and the refusal follows. A path that follows links would make
+    the folder in the target. After: the folder is replaced with a link before it is reopened,
+    and only O_NOFOLLOW on that reopen refuses it.
+    """
+    app, data = _app(tmp_path, request, engine_kind)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real = secret_key._mkdir_private
+
+    def plant(parent_fd, name):
+        if when == "before":
+            (data / name).symlink_to(elsewhere)
+        real(parent_fd, name)
+        if when == "after":
+            (data / name).rmdir()
+            (data / name).symlink_to(elsewhere)
+
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        shutil.rmtree(data / "keys")
+        monkeypatch.setattr(secret_key, "_mkdir_private", plant)
+        refused = client.post(FORGET, headers=headers, json=WORD)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.LOCKED
+        assert (data / "keys").is_symlink() and list(elsewhere.iterdir()) == []
+        assert len(_rows(app)[0]) == 1
+        assert _audit(app, "secrets.forgotten") is None
+        monkeypatch.setattr(secret_key, "_mkdir_private", real)
+        (data / "keys").unlink()
+        # The hold was given back, so Forget can run once the link is gone.
+        assert client.post(FORGET, headers=headers, json=WORD).status_code == 200
+
+
+@pytest.mark.parametrize("engine_kind", ENGINES)
+def test_forget_does_not_make_a_folder_for_an_operator_named_key_file(tmp_path, request, engine_kind):
+    """An operator-named file keeps today's refusal when its folder is missing."""
+    folder = tmp_path / "operator" / "keys"
+    folder.mkdir(parents=True)
+    target = folder / "held.key"
+    _write(target, [Fernet.generate_key()])
+    app, _data = _app(tmp_path, request, engine_kind, secret_key_file=str(target))
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Office DNS").status_code == 201
+        shutil.rmtree(folder)
+        refused = client.post(FORGET, headers=headers, json=WORD)
+        assert refused.status_code == 409 and refused.json()["detail"] == secret_store.LOCKED
+        assert not folder.exists()
+        assert len(_rows(app)[0]) == 1
+        assert _audit(app, "secrets.forgotten") is None
