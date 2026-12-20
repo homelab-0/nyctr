@@ -50,6 +50,9 @@ def test_a_typed_key_is_saved_and_used_right_after_forget(tmp_path, request, eng
         headers = live_signin(client)
         assert _source(client, headers, "Before").status_code == 201
         before = key.read_bytes()
+        # Start-up's own reminder is already gone, so only Forget can bring it back.
+        app.state.secret_attention = ""
+        assert client.get("/api/secrets/status", headers=headers).json()["attention"] == ""
         forgotten = client.post(FORGET, headers=headers, json=WORD)
         assert forgotten.status_code == 200, forgotten.text
         body = forgotten.json()
