@@ -501,4 +501,16 @@ describe('the Notices card in Setup', () => {
     await screen.findByText('Key saved');
     expect(document.body.textContent).toContain('Saved 16 Nov 2026');
   });
+
+  it('disables Replace key and Remove key in the demo, where nothing can be saved', async () => {
+    mockApi({ 'GET /notices': () => ({ ...savedKey, editable: false }) });
+    render(<NoticesPanel />);
+    await screen.findByText('Key saved');
+    expect(
+      (screen.getByRole('button', { name: 'Replace key' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByRole('button', { name: 'Remove key' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
 });
