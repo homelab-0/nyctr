@@ -21,6 +21,7 @@ from nyctr.source_credential import (
     NEED_KEY,
     NEED_NAME,
     NEED_REMOVE,
+    EMPTY_KEY,
     SPACED_KEY,
     UNREADABLE,
 )
@@ -954,3 +955,16 @@ def test_an_empty_key_and_a_key_with_a_space_are_refused_in_their_own_words():
             assert "two words" not in refused.value.detail
     assert source_credential.EMPTY_KEY == "Not saved. Type the key."
     assert source_credential.SPACED_KEY == "Not saved. A key has no spaces in it."
+
+
+def test_a_source_refuses_an_empty_key_and_a_key_with_a_space_in_their_own_words(tmp_path, request):
+    """Both are refused over HTTP with their own sentence, nothing is echoed and nothing is saved."""
+    app, _data = _app(tmp_path, request, "sqlite")
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        empty = _create(client, headers, api_key="")
+        assert empty.status_code == 422 and empty.json()["detail"] == EMPTY_KEY
+        spaced = _create(client, headers, api_key="two words")
+        assert spaced.status_code == 422 and spaced.json()["detail"] == SPACED_KEY
+        assert "two words" not in spaced.text and _secrets(app) == []
+        assert client.get("/api/integrations", headers=headers).json() == []

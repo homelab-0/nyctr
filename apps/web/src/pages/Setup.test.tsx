@@ -161,7 +161,7 @@ describe('access rule in Setup', () => {
   }
   const tier = async (name: string) => within(await screen.findByRole('region', { name }));
 
-  it('names each kind of source once when changes are switched off', async () => {
+  it('names each source id once, as the setting takes it, when changes are switched off', async () => {
     const source = (id: string, provider: string, provider_name: string) => ({
       id,
       name: id,
@@ -179,7 +179,7 @@ describe('access rule in Setup', () => {
     ];
     mockApi({ 'GET /rules': read });
     render(<Setup params={new URLSearchParams('tab=rule')} />);
-    expect(await screen.findByText(/integration \(UniFi Network, NextDNS\) in/)).toBeDefined();
+    expect(await screen.findByText(/integration \(unifi_network, nextdns\) in/)).toBeDefined();
   });
 
   it('says which kinds of block can open by themselves and which always come to the administrator', async () => {

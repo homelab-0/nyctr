@@ -290,12 +290,8 @@ function RulePanel({ rules, reload }: { rules: Rules; reload: () => void }) {
               <p>
                 Requests are still scored and shown. To let the rule act, an operator names the
                 source's integration (
-                {[
-                  ...new Map(
-                    openers.map((source) => [source.provider, source.provider_name]),
-                  ).values(),
-                ].join(', ')}
-                ) in NYCTR_PROVIDER_WRITES on the server.
+                {[...new Set(openers.map((source) => source.provider))].join(', ')}) in
+                NYCTR_PROVIDER_WRITES on the server.
               </p>
             </div>
           </div>
