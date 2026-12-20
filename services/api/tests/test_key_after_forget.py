@@ -191,3 +191,31 @@ def test_a_data_folder_startup_would_refuse_gets_no_new_key(tmp_path, request, m
         assert forgotten.status_code == 200, forgotten.text
         assert not (data / "keys" / "secrets.key").exists()
         assert forgotten.json()["state"] != "ready" and forgotten.json()["attention"] == ""
+
+
+def test_a_keys_folder_that_is_not_private_says_so_instead_of_asking_for_a_restart(tmp_path, request):
+    app, data = _app(tmp_path, request, "sqlite")
+    key = data / "keys" / "secrets.key"
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Before").status_code == 201
+        key.parent.chmod(0o755)
+        forgotten = client.post(FORGET, headers=headers, json=WORD)
+        assert forgotten.status_code == 200, forgotten.text
+        assert forgotten.json()["note"] == secret_store.PRIVATE_FOLDER and not key.exists()
+        assert CANARY not in forgotten.text
+
+
+def test_the_status_read_after_forget_gives_the_same_new_file_sentence_as_the_answer(tmp_path, request):
+    target = tmp_path / "held.key"
+    _write(target, [Fernet.generate_key()])
+    root = tmp_path / "operator"
+    root.mkdir()
+    app, _data = _app(root, request, "sqlite", secret_key_file=str(target))
+    with TestClient(app) as client:
+        headers = live_signin(client)
+        assert _source(client, headers, "Before").status_code == 201
+        target.unlink()
+        answer = client.post(FORGET, headers=headers, json=WORD).json()
+        read = client.get("/api/secrets/status", headers=headers).json()
+        assert answer["message"] == read["message"] == secret_key.SERVER_NEW

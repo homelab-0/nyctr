@@ -24,6 +24,8 @@ CONFLICT = "Someone else saved this first. Reload and try again."
 LOCKED = "Saved keys are locked. Ask whoever runs Nyctr to restore the key file."
 NO_KEY = "Nyctr has no key to lock saved keys with right now. Restart Nyctr and it will make one."
 NEW_FILE = secret_key.SERVER_NEW
+PRIVATE_FOLDER = ("Saved keys are removed, but Nyctr's keys folder is not private. "
+                  "Set it to mode 0700 owned by Nyctr, then restart Nyctr.")
 RENEW_NOTE = "Saved keys are removed, but Nyctr could not make its new key yet. Restart Nyctr and it will make one."
 LOCKED_TEXTS = frozenset({LOCKED, NO_KEY, NEW_FILE, secret_key.NOWHERE})
 UNUSABLE = "This saved key can't be used. Type it again."
@@ -207,7 +209,11 @@ def report(db: Session, settings: Settings, attention: str = "") -> dict[str, st
             _live(settings, count, check, opened, inspect=True), secret_count=count)
         owners = _owners(db)
     shown = attention if decision.state == "ready" and attention == secret_key.MADE else ""
-    return {"state": decision.state, "message": decision.message, "source": decision.source,
+    message = decision.message
+    # With nothing saved, an unreadable key file the operator named has nothing to restore.
+    if decision.state == "locked" and decision.source == "server" and not count:
+        message = NEW_FILE
+    return {"state": decision.state, "message": message, "source": decision.source,
             "location": decision.location, "count": count, "attention": shown, "owners": owners}
 
 
@@ -623,6 +629,9 @@ def renew_key(db: Session, settings: Settings) -> bool:
         # when this hold began, so what is there now is this attempt's own.
         if secret_key.file_state(path) != "missing" and not secret_key.discard_unfinished(path):
             raise Refused(secret_key.DAMAGED) from None
+        # A restart cannot fix a folder startup would also refuse to put a key in.
+        if not secret_key.folder_is_private(path):
+            raise Refused(PRIVATE_FOLDER) from None
         raise Refused(RENEW_NOTE) from None
     current = db.get(Setting, CHECK_KEY)
     if current is None:

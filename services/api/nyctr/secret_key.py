@@ -651,6 +651,15 @@ def discard_unfinished(path: str | Path) -> bool:
     return True
 
 
+def folder_is_private(path: str | Path) -> bool:
+    """Whether the folder holding the key is owned by Nyctr with no group or world access."""
+    try:
+        info = os.lstat(_path(path).parent)
+    except (OSError, KeyUnavailable):
+        return False
+    return stat.S_ISDIR(info.st_mode) and _owned(info) and not info.st_mode & 0o077
+
+
 def can_keep(data_dir: str) -> bool:
     """Whether the data directory is one startup would keep a key in (owner, mode, no link)."""
     return _can_keep(data_dir)

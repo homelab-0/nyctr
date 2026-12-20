@@ -1246,9 +1246,6 @@ def create_app(settings: Settings | None = None):
             report = secret_store.report(db, settings, getattr(request.app.state, "secret_attention", ""))
             if note:
                 report["note"] = note
-            # Forget left nothing saved, so an unreadable key file the operator named has nothing to restore.
-            if renew and report["state"] == "locked" and report["source"] == "server" and not report["count"]:
-                report["message"] = secret_store.NEW_FILE
             return report
         finally:
             secret_store.end_rotation()
